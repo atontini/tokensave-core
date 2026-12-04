@@ -299,6 +299,14 @@ pub fn is_test_file_with_source_overrides(path: &str, source_path_overrides: &[S
         return true;
     }
 
+    // C# / .NET test class files follow PascalCase `*Tests.cs` / `*Test.cs`
+    // naming. Match case-sensitively on the basename so production nouns like
+    // `Latest.cs` or `Contest.cs` are not misclassified.
+    let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
+    if file_name.ends_with("Tests.cs") || file_name.ends_with("Test.cs") {
+        return true;
+    }
+
     let match_opts = glob::MatchOptions {
         case_sensitive: true,
         require_literal_separator: false,
