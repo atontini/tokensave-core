@@ -1,0 +1,240 @@
+{
+  "baseline": {
+    "binary": "/tmp/claude-1000/s/953883941022/scratchpad/bench/target-baseline/release/tokensave",
+    "version_first_ms": 3.855741999359452,
+    "version_warm": {
+      "n": 30,
+      "mean_ms": 3.637152666791129,
+      "p50_ms": 3.6118710013397504,
+      "p95_ms": 3.949325999201392,
+      "p99_ms": 3.9624630007892847,
+      "min_ms": 3.365915999893332,
+      "max_ms": 3.9624630007892847
+    },
+    "full_index": {
+      "n": 3,
+      "mean_ms": 11739.974120332894,
+      "p50_ms": 11623.634253999626,
+      "p95_ms": 11976.445393998802,
+      "p99_ms": 11976.445393998802,
+      "min_ms": 11619.842713000253,
+      "max_ms": 11976.445393998802
+    },
+    "full_index_peak_rss_mb": 393.859375,
+    "full_index_cpu_s": 14.643333333333333,
+    "status": {
+      "n": 20,
+      "mean_ms": 23.804702349843865,
+      "p50_ms": 23.675303998970776,
+      "p95_ms": 27.032190999307204,
+      "p99_ms": 27.448716999060707,
+      "min_ms": 22.369136999259354,
+      "max_ms": 27.448716999060707
+    },
+    "search_process": {
+      "n": 100,
+      "mean_ms": 17.78987859015615,
+      "p50_ms": 16.67142699989199,
+      "p95_ms": 25.108423000347102,
+      "p99_ms": 31.993456999771297,
+      "min_ms": 13.612531998660415,
+      "max_ms": 35.134128000208875
+    },
+    "search_output_bytes_total": 21719,
+    "search_digests": {
+      "TokenSave": "b3dc77abbc4ecf29aa6f82ac1c52e1f32c2e944bc7b15d12df77d07b1b238242",
+      "Database": "ad2b536d58e50e795e56938d7a5019211dcf87693d02b911d143d29f4bf5f7a5",
+      "sync": "0a3ad8eddd94760e04d7d230f97912c6b908172f77de577bbd98b319b8b62298",
+      "resolve": "2be5ba2344638510b17ac8d19df3dd7ab49df9ac278661892e1b22071baf014e",
+      "extract": "737e54e10b3af40a1317a1d5f7b69bd54405676538a79748aa1f8a94794e87ca",
+      "config": "d0fa0709f6bab3083b0e3185a420cd3090194a5736d8355bd35ab00bae9356c6",
+      "search": "c6bbc0d9c98d41ad63c0c37920ca1d942b7b36d2c751506435276ea51250df4c",
+      "context": "36b5f1871340d70acf83c88d118efba2741013bc40b524eddd62d23f66f367f0",
+      "graph": "1362571fb0b8cc30a3b917b50348468ed374f3c92d0bea430e800f3da1f05ecb",
+      "migration": "7b164c8d2a866c68e745c9a2e3a7722ac9642fb65b68bb63894eee780f525060",
+      "branch": "ac10659c7162ac08e50efbc3019c02723d43b69f2e79651bb0200672646eb77d",
+      "worktree": "c65b3d21d69e7a7f8375f7501b2f54d23cf95ffc255476122280337bfdf6c26a",
+      "cancel": "5e2306acd6f2ad6a6523b65a37a10db0053aaa9953a2f36fae1d69e816dd4ebf",
+      "token": "7e025b1fa5949eed1c3f665d2e1a864f4999098dcbd30ea677bfd66c2f159b8f",
+      "parser": "e25735df845884e148f1051cebd7b174f6d6bec779cdd40972433bd3720271a0",
+      "language": "b0653ffd8ca14439060f2ae76169c8ce941c514e0b661bd74a60aac52f7e8672",
+      "edge": "4973e733b34bd8c7d2c03a432b5f72ffa3119ec88dee3d07ef246ad9dd9ffcbc",
+      "node": "e7298f20ee0bab9191d39b02f58fd84cf3a65eb7a5ac3d70c61801de8c0f1c93",
+      "impact": "0ae2c3a72c9d773dd90afe6edeeff9a5e7f531dbc42c14ca14172e1953a09067",
+      "callers": "59a177bdecd0cc99ae6c4dc85caa5900f7c030e49863af9bcafe556533960234"
+    },
+    "search_peak_rss_mb": 34.37890625,
+    "search_cpu_s": 0.01,
+    "context_outputs": {
+      "how does incremental sync detect changed files": {
+        "bytes": 1741,
+        "approx_tokens": 435,
+        "sha256": "b393c1315f3d12cf4af24172468e3979b01277ced61834cb2892178131ba5c97",
+        "peak_rss_mb": 44.94921875
+      },
+      "where are database migrations applied": {
+        "bytes": 1576,
+        "approx_tokens": 394,
+        "sha256": "ffb73319ffba87b9c565952402b6815077ca4588dc76f04528a30e1efad57fc8",
+        "peak_rss_mb": 43.23828125
+      },
+      "how are cross-file references resolved": {
+        "bytes": 1259,
+        "approx_tokens": 314,
+        "sha256": "36faaffb9a9c65a0c52f67c484355bbd1abe8f7ce23cc0ad1eb26daae7b46bd1",
+        "peak_rss_mb": 43.78125
+      },
+      "how does the MCP server dispatch tool calls": {
+        "bytes": 967,
+        "approx_tokens": 241,
+        "sha256": "1f5ae743816d76190fe19f73a8521a1f0cf6cf2e1e5c0b386f51d82a7fadc634",
+        "peak_rss_mb": 43.828125
+      },
+      "how is the context for a task assembled and ranked": {
+        "bytes": 1433,
+        "approx_tokens": 358,
+        "sha256": "65b0e6e07f0b1b9419047d701a77d06009d3df15014467b930966561466c2474",
+        "peak_rss_mb": 44.875
+      }
+    },
+    "context_process": {
+      "n": 5,
+      "mean_ms": 33.34416359975876,
+      "p50_ms": 36.47265499967034,
+      "p95_ms": 40.049110999461845,
+      "p99_ms": 40.049110999461845,
+      "min_ms": 24.527891000616364,
+      "max_ms": 40.049110999461845
+    },
+    "incremental_sync_10_files": {
+      "n": 3,
+      "mean_ms": 19535.8526396667,
+      "p50_ms": 19440.41468099931,
+      "p95_ms": 19776.02887499961,
+      "p99_ms": 19776.02887499961,
+      "min_ms": 19391.11436300118,
+      "max_ms": 19776.02887499961
+    }
+  },
+  "refactored": {
+    "binary": "/tmp/claude-1000/s/953883941022/scratchpad/bench/target-new/release/tokensave",
+    "version_first_ms": 3.678218001368805,
+    "version_warm": {
+      "n": 30,
+      "mean_ms": 3.723196333279096,
+      "p50_ms": 3.646591998403892,
+      "p95_ms": 4.236067999954685,
+      "p99_ms": 4.448400000910624,
+      "min_ms": 3.4768429995892802,
+      "max_ms": 4.448400000910624
+    },
+    "full_index": {
+      "n": 3,
+      "mean_ms": 11658.98017333287,
+      "p50_ms": 11620.534308998685,
+      "p95_ms": 11819.164058000752,
+      "p99_ms": 11819.164058000752,
+      "min_ms": 11537.24215299917,
+      "max_ms": 11819.164058000752
+    },
+    "full_index_peak_rss_mb": 384.1171875,
+    "full_index_cpu_s": 14.589999999999998,
+    "status": {
+      "n": 20,
+      "mean_ms": 23.073291200125823,
+      "p50_ms": 22.8319609996106,
+      "p95_ms": 24.3973710003047,
+      "p99_ms": 25.212907001332496,
+      "min_ms": 22.371798999301973,
+      "max_ms": 25.212907001332496
+    },
+    "search_process": {
+      "n": 100,
+      "mean_ms": 17.734090349968028,
+      "p50_ms": 17.020143999616266,
+      "p95_ms": 24.949822000053246,
+      "p99_ms": 27.06144699914148,
+      "min_ms": 13.549603001592914,
+      "max_ms": 32.37250999882235
+    },
+    "search_output_bytes_total": 21719,
+    "search_digests": {
+      "TokenSave": "b3dc77abbc4ecf29aa6f82ac1c52e1f32c2e944bc7b15d12df77d07b1b238242",
+      "Database": "ad2b536d58e50e795e56938d7a5019211dcf87693d02b911d143d29f4bf5f7a5",
+      "sync": "0a3ad8eddd94760e04d7d230f97912c6b908172f77de577bbd98b319b8b62298",
+      "resolve": "2be5ba2344638510b17ac8d19df3dd7ab49df9ac278661892e1b22071baf014e",
+      "extract": "737e54e10b3af40a1317a1d5f7b69bd54405676538a79748aa1f8a94794e87ca",
+      "config": "d0fa0709f6bab3083b0e3185a420cd3090194a5736d8355bd35ab00bae9356c6",
+      "search": "c6bbc0d9c98d41ad63c0c37920ca1d942b7b36d2c751506435276ea51250df4c",
+      "context": "36b5f1871340d70acf83c88d118efba2741013bc40b524eddd62d23f66f367f0",
+      "graph": "1362571fb0b8cc30a3b917b50348468ed374f3c92d0bea430e800f3da1f05ecb",
+      "migration": "7b164c8d2a866c68e745c9a2e3a7722ac9642fb65b68bb63894eee780f525060",
+      "branch": "ac10659c7162ac08e50efbc3019c02723d43b69f2e79651bb0200672646eb77d",
+      "worktree": "c65b3d21d69e7a7f8375f7501b2f54d23cf95ffc255476122280337bfdf6c26a",
+      "cancel": "5e2306acd6f2ad6a6523b65a37a10db0053aaa9953a2f36fae1d69e816dd4ebf",
+      "token": "7e025b1fa5949eed1c3f665d2e1a864f4999098dcbd30ea677bfd66c2f159b8f",
+      "parser": "e25735df845884e148f1051cebd7b174f6d6bec779cdd40972433bd3720271a0",
+      "language": "b0653ffd8ca14439060f2ae76169c8ce941c514e0b661bd74a60aac52f7e8672",
+      "edge": "4973e733b34bd8c7d2c03a432b5f72ffa3119ec88dee3d07ef246ad9dd9ffcbc",
+      "node": "e7298f20ee0bab9191d39b02f58fd84cf3a65eb7a5ac3d70c61801de8c0f1c93",
+      "impact": "0ae2c3a72c9d773dd90afe6edeeff9a5e7f531dbc42c14ca14172e1953a09067",
+      "callers": "59a177bdecd0cc99ae6c4dc85caa5900f7c030e49863af9bcafe556533960234"
+    },
+    "search_peak_rss_mb": 34.3828125,
+    "search_cpu_s": 0.0,
+    "context_outputs": {
+      "how does incremental sync detect changed files": {
+        "bytes": 1741,
+        "approx_tokens": 435,
+        "sha256": "b393c1315f3d12cf4af24172468e3979b01277ced61834cb2892178131ba5c97",
+        "peak_rss_mb": 45.49609375
+      },
+      "where are database migrations applied": {
+        "bytes": 1576,
+        "approx_tokens": 394,
+        "sha256": "ffb73319ffba87b9c565952402b6815077ca4588dc76f04528a30e1efad57fc8",
+        "peak_rss_mb": 43.47265625
+      },
+      "how are cross-file references resolved": {
+        "bytes": 1259,
+        "approx_tokens": 314,
+        "sha256": "36faaffb9a9c65a0c52f67c484355bbd1abe8f7ce23cc0ad1eb26daae7b46bd1",
+        "peak_rss_mb": 43.875
+      },
+      "how does the MCP server dispatch tool calls": {
+        "bytes": 967,
+        "approx_tokens": 241,
+        "sha256": "1f5ae743816d76190fe19f73a8521a1f0cf6cf2e1e5c0b386f51d82a7fadc634",
+        "peak_rss_mb": 44.14453125
+      },
+      "how is the context for a task assembled and ranked": {
+        "bytes": 1433,
+        "approx_tokens": 358,
+        "sha256": "65b0e6e07f0b1b9419047d701a77d06009d3df15014467b930966561466c2474",
+        "peak_rss_mb": 45.03125
+      }
+    },
+    "context_process": {
+      "n": 5,
+      "mean_ms": 31.13635939989763,
+      "p50_ms": 27.057601999331382,
+      "p95_ms": 43.443176999062416,
+      "p99_ms": 43.443176999062416,
+      "min_ms": 24.973368999781087,
+      "max_ms": 43.443176999062416
+    },
+    "incremental_sync_10_files": {
+      "n": 3,
+      "mean_ms": 19548.182214000917,
+      "p50_ms": 19520.30786600153,
+      "p95_ms": 19762.071491000825,
+      "p99_ms": 19762.071491000825,
+      "min_ms": 19362.167285000396,
+      "max_ms": 19762.071491000825
+    }
+  },
+  "parity": {
+    "search_outputs_identical": true,
+    "context_outputs_identical": true
+  }
+}

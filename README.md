@@ -8,7 +8,7 @@ Its goal is to reduce unnecessary token consumption, improve context relevance a
 
 ## Project Status
 
-> **Under development.** TokenSave Core is planned as an extraction of the reusable components of TokenSave into a standalone Rust library. Its public API is not yet stable.
+> **Under development.** TokenSave Core contains the engine extracted from the TokenSave CLI 7.18.1 (extraction, resolution, the libSQL code graph, incremental sync, graph queries and context assembly). The CLI consumes it on a local integration branch. The public API is not yet stable; see [docs/API.md](docs/API.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/MIGRATION-PROGRESS.md](docs/MIGRATION-PROGRESS.md).
 
 ## Goals
 
@@ -20,11 +20,15 @@ Its goal is to reduce unnecessary token consumption, improve context relevance a
 - Minimize unnecessary dependencies and runtime overhead.
 - Enable third-party integrations.
 
-## Planned Features
+## Features
+
+Available now (extracted from the CLI): codebase indexing for 50+ languages, incremental indexing, lexical symbol search, symbol-aware context retrieval, code relationship analysis, call and dependency graphs, context ranking, multi-branch indexes and git worktree awareness. Planned, not yet implemented: semantic (embedding-based) search and pluggable storage or embedding providers.
+
+## Feature Areas
 
 - Codebase indexing
 - Incremental indexing
-- Semantic and lexical search
+- Semantic (planned) and lexical search
 - Symbol-aware context retrieval
 - Code relationship analysis
 - Dependency and call graph analysis
@@ -84,7 +88,14 @@ Additional platforms may be considered based on community demand and technical f
 
 ## Installation
 
-Distribution through crates.io is planned once the library reaches an initial usable release.
+Not published yet (`publish = false`). During development, depend on a sibling checkout:
+
+```toml
+[dependencies]
+tokensave-core = { path = "../tokensave-core" }
+```
+
+Distribution through crates.io is planned once the API stabilizes; the crate is versioned in lockstep with the `tokensave` CLI.
 
 ## TokenSave Ecosystem
 
@@ -96,16 +107,16 @@ Distribution through crates.io is planned once the library reaches an initial us
 
 ## Roadmap
 
-- [ ] Identify reusable components in TokenSave.
-- [ ] Define public API boundaries.
-- [ ] Extract the indexing engine.
-- [ ] Extract search and context retrieval functionality.
+- [x] Identify reusable components in TokenSave.
+- [x] Define public API boundaries (initial; see docs/API.md).
+- [x] Extract the indexing engine.
+- [x] Extract search and context retrieval functionality.
 - [ ] Introduce configurable storage interfaces.
-- [ ] Establish integration and regression tests.
-- [ ] Integrate TokenSave CLI with TokenSave Core.
+- [x] Establish integration and regression tests.
+- [x] Integrate TokenSave CLI with TokenSave Core (local branch).
 - [ ] Enable consumption by TokenSave plugins.
 - [ ] Publish API documentation.
-- [ ] Establish a performance benchmark suite.
+- [x] Establish a performance benchmark suite (see docs/BENCHMARKS.md).
 - [ ] Publish the initial release on crates.io.
 - [ ] Stabilize the public API.
 
@@ -133,4 +144,4 @@ Contributions should prioritize:
 
 ## License
 
-The licensing terms will be defined consistently with the TokenSave ecosystem before the initial public release.
+MIT (see [LICENSE](LICENSE)). The engine code was extracted from the MIT-licensed TokenSave CLI, whose license and copyright notice it keeps.
