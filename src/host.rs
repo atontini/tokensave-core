@@ -6,15 +6,23 @@
 //! these values came from the CLI's own `CARGO_PKG_VERSION`; the host now
 //! reports its version once at startup with [`set_version`].
 //!
-//! `tokensave-core` is versioned in lockstep with the `tokensave` CLI, so the
-//! default ([`CORE_VERSION`]) equals the CLI version even when a host never
-//! calls [`set_version`] (for example library tests). The CLI asserts the
-//! lockstep in its test suite.
+//! `tokensave-core` has its own version ([`CORE_VERSION`]), independent of
+//! the `tokensave` CLI. Persisted state is read by the CLI, whose reindex
+//! policy ([`bump_kind`]) compares CLI versions, so a host that never calls
+//! [`set_version`] (for example library tests or embedders) stamps
+//! [`DEFAULT_HOST_VERSION`], the CLI release whose state format this engine
+//! writes, never the core's own version.
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// Version of this `tokensave-core` build.
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Version stamped into persisted state when the host never calls
+/// [`set_version`]: the `tokensave` CLI release whose persisted-state format
+/// this engine writes. Update it when the engine is synchronized with a newer
+/// CLI release.
+pub const DEFAULT_HOST_VERSION: &str = "7.18.1";
 
 /// Environment variable holding the home directory on Unix.
 const HOME_ENV: &str = "HOME";
@@ -33,9 +41,9 @@ pub fn set_version(version: &'static str) -> bool {
 }
 
 /// Version stamped into persisted state: the host version when set, otherwise
-/// [`CORE_VERSION`].
+/// [`DEFAULT_HOST_VERSION`].
 pub fn version() -> &'static str {
-    HOST_VERSION.get().copied().unwrap_or(CORE_VERSION)
+    HOST_VERSION.get().copied().unwrap_or(DEFAULT_HOST_VERSION)
 }
 
 /// Returns true if the running build is a beta/prerelease version.
@@ -171,5 +179,24 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_host_version_is_a_stable_cli_release() {
+        let parsed = parse_version(DEFAULT_HOST_VERSION);
+        assert!(
+            matches!(parsed, Some((major, _, _, None)) if major > 0),
+            "DEFAULT_HOST_VERSION must be a stable CLI release, got {DEFAULT_HOST_VERSION}"
+        );
+    }
+
+    #[test]
+    fn core_version_is_not_stamped_by_default() {
+        assert_ne!(DEFAULT_HOST_VERSION, CORE_VERSION);
     }
 }

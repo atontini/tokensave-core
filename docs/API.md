@@ -1,7 +1,7 @@
 # TokenSave Core public API
 
-Status: **unstable**. The surface below mirrors the modules extracted from the
-`tokensave` CLI 7.18.1 and is what the CLI uses today. Generated reference
+Status: **unstable** (0.x). The surface below mirrors the modules extracted
+from the `tokensave` CLI 7.18.1 and is what the CLI uses today. Generated reference
 documentation: `cargo doc --no-deps --open`.
 
 ## Quick start
@@ -16,8 +16,8 @@ use tokensave_core::types::BuildContextOptions;
 async fn main() -> tokensave_core::errors::Result<()> {
     let root = Path::new("/path/to/repo");
 
-    // Once per process, only if the host ships in lockstep with the CLI.
-    tokensave_core::host::set_version(tokensave_core::host::CORE_VERSION);
+    // No `host::set_version` call: only the `tokensave` CLI registers its
+    // version. Other hosts stamp `host::DEFAULT_HOST_VERSION`.
 
     // Create `.tokensave/` and build the full index, or open an existing one.
     let project = match TokenSave::open(root).await {
@@ -81,9 +81,11 @@ is a stable contract: `extraction::*` internals, `resolution::*`,
 ## Host contract
 
 1. Call `host::set_version` once, before any other call, **only** when the
-   host is versioned in lockstep with the `tokensave` CLI. Otherwise leave
-   it: the core version is stamped into index state, and the CLI's
-   reindex policy (`bump_kind`) is defined against it.
+   host is the `tokensave` CLI (or ships in lockstep with it), passing the
+   CLI version. Otherwise leave it: `host::DEFAULT_HOST_VERSION` is stamped
+   into index state, and the CLI's reindex policy (`bump_kind`) is defined
+   against CLI versions. Never pass `host::CORE_VERSION`: the core is
+   versioned independently.
 2. Hold one `TokenSave` per project for the life of the process.
 3. Extraction runs in-process unless the executable is named `tokensave` and
    implements the hidden `extract-worker` subcommand (the CLI does).

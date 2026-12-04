@@ -88,14 +88,19 @@ Additional platforms may be considered based on community demand and technical f
 
 ## Installation
 
-Not published yet (`publish = false`). During development, depend on a sibling checkout:
+The crate is published on [crates.io](https://crates.io/crates/tokensave-core). It is versioned independently of the `tokensave` CLI; while the API is unstable, releases are 0.x and a minor version bump may break it:
+
+```toml
+[dependencies]
+tokensave-core = "0.1"
+```
+
+During development, depend on a sibling checkout instead:
 
 ```toml
 [dependencies]
 tokensave-core = { path = "../tokensave-core" }
 ```
-
-Distribution through crates.io is planned once the API stabilizes; the crate is versioned in lockstep with the `tokensave` CLI.
 
 ## TokenSave Ecosystem
 
