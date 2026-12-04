@@ -38,18 +38,19 @@ mod staleness;
 mod util;
 mod watch;
 
+pub use extract::normalize_rel_path;
 pub(crate) use extract::*;
 pub(crate) use guard::*;
 pub use guard::{
-    acquire_branch_operation_lock, try_acquire_auto_sync_lock, try_acquire_sync_lock,
-    AutoSyncLockGuard, BranchOperationLock, SyncLockGuard,
+    acquire_branch_operation_lock, sync_in_progress, try_acquire_auto_sync_lock,
+    try_acquire_sync_lock, AutoSyncLockGuard, BranchOperationLock, SyncLockGuard,
 };
 pub use indexing::{detect_skipped_hidden_dirs, detect_tracked_ambiguous_excludes};
 pub use rename::{validate_identifier, RenameConfidence, RenameOutcome, RenamePlan, RenameSite};
 pub use runtime::{BranchLease, BranchRuntime};
 pub use staleness::{AutoSyncScope, BranchDrift, DEFAULT_MAX_AUTO_SYNC_FILES};
-pub use util::is_test_file;
 pub(crate) use util::*;
+pub use util::{is_test_file, is_test_file_with_source_overrides};
 pub use watch::WatchIgnore;
 pub use watch::{
     is_transient_file_name, WatchPlan, WatchedChange, MAX_PENDING_PATHS as WATCH_MAX_PENDING_PATHS,

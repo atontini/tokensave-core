@@ -218,7 +218,7 @@ pub fn find_node_at_exact_range(
 /// Split body text into alphanumeric runs (a–z, A–Z, 0–9, underscore).
 /// Whitespace and punctuation are skipped. Numbers are kept as their
 /// literal text so `1` and `2` are different tokens (helps shingles).
-pub(crate) fn tokenize(body: &str) -> Vec<&str> {
+pub fn tokenize(body: &str) -> Vec<&str> {
     let bytes = body.as_bytes();
     let mut tokens: Vec<&str> = Vec::new();
     let mut i = 0usize;

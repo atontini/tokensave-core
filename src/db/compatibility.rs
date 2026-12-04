@@ -84,7 +84,7 @@ pub async fn preflight(path: &Path, latest: u32) -> Result<()> {
 }
 
 /// Inspect the database with a bounded wait for concurrent SQLite locks.
-pub(crate) async fn preflight_with_busy_timeout(
+pub async fn preflight_with_busy_timeout(
     path: &Path,
     latest: u32,
     busy_timeout: Duration,
@@ -118,11 +118,7 @@ pub async fn mark_empty(conn: &Connection) -> Result<()> {
     let count = scalar(conn, "SELECT count(*) FROM sqlite_schema").await?;
     let origin = scalar(conn, "PRAGMA application_id").await?;
     if count == 0 && origin == 0 {
-        let origin = if crate::host::is_beta() {
-            BETA
-        } else {
-            STABLE
-        };
+        let origin = if crate::host::is_beta() { BETA } else { STABLE };
         conn.execute(&format!("PRAGMA application_id = {origin}"), ())
             .await?;
     }

@@ -282,7 +282,7 @@ impl TokenSave {
         self.watch_directories_with_ignore(start, limit, &mut WatchIgnore::default())
     }
 
-    pub(crate) fn watch_directories_with_ignore(
+    pub fn watch_directories_with_ignore(
         &self,
         start: &Path,
         limit: usize,
@@ -352,7 +352,6 @@ impl TokenSave {
         removed: &HashSet<PathBuf>,
         ignore_cache: &mut WatchIgnore,
     ) -> std::io::Result<Vec<WatchedChange>> {
-
         let mut directories = HashSet::new();
         let mut additional = Vec::new();
         for change in changes {
@@ -397,7 +396,6 @@ impl TokenSave {
         dirs: &[PathBuf],
         ignore_cache: &mut WatchIgnore,
     ) -> std::io::Result<(Vec<PathBuf>, bool)> {
-
         let exts = self.watch_supported_extensions();
         let exts: Vec<_> = exts.iter().map(String::as_str).collect();
         let mut remaining = MAX_WATCHED_DIRS;
@@ -460,7 +458,7 @@ impl TokenSave {
             .await
     }
 
-    pub(crate) async fn plan_watch_batch_with_ignore(
+    pub async fn plan_watch_batch_with_ignore(
         &self,
         changes: &[WatchedChange],
         gitignore_cache: &mut WatchIgnore,
@@ -509,8 +507,8 @@ impl TokenSave {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_transient_file_name, HashSet, TokenSave, WatchIgnore, WatchedChange};
     use super::MAX_PENDING_PATHS;
+    use super::{is_transient_file_name, HashSet, TokenSave, WatchIgnore, WatchedChange};
 
     #[tokio::test]
     async fn kqueue_directory_listing_finds_multiple_children_in_scope() {

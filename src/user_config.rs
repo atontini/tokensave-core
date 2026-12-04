@@ -823,7 +823,7 @@ fn set_tmp_file_mode(tmp_path: &std::path::Path, target: &std::path::Path) -> bo
 /// so a crash or a full disk mid-write can't leave `path` truncated or
 /// corrupt. The temp file name mixes the process ID with a per-process
 /// counter so it is unique per invocation, not just per process.
-pub(crate) fn write_atomic(path: &std::path::Path, contents: &str) -> bool {
+pub fn write_atomic(path: &std::path::Path, contents: &str) -> bool {
     #[cfg(test)]
     if TEST_WRITE_FAILURE.with(|cell| cell.borrow().as_deref() == Some(path)) {
         return false;
@@ -996,7 +996,7 @@ pub fn disabled_tool_areas_setting() -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) const CONFIG_LOCK_FILENAME: &str = "config.toml.lock";
+pub const CONFIG_LOCK_FILENAME: &str = "config.toml.lock";
 
 /// Returns the path to the advisory lock guarding `config.toml`'s
 /// read-modify-write span in `save()` (see `merge_config_file`'s doc

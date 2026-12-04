@@ -288,10 +288,7 @@ pub fn is_test_file(path: &str) -> bool {
 
 /// Returns `true` if the file path looks like a test file after applying
 /// project-level source-path overrides.
-pub(crate) fn is_test_file_with_source_overrides(
-    path: &str,
-    source_path_overrides: &[String],
-) -> bool {
+pub fn is_test_file_with_source_overrides(path: &str, source_path_overrides: &[String]) -> bool {
     let normalized = path.replace('\\', "/");
     let lower = normalized.to_ascii_lowercase();
 

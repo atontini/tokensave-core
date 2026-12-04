@@ -9,8 +9,9 @@
 //! ## Entry points
 //!
 //! - [`tokensave::TokenSave`]: the engine handle for one project (open/init,
-//!   index, sync, search, graph queries, context). Clone it to share one
-//!   database connection pool across concurrent requests.
+//!   index, sync, search, graph queries, context). Its query methods take
+//!   `&self`; hold one handle per project and share it (by reference or
+//!   `Arc`) across concurrent requests.
 //! - [`config`]: project configuration (`.tokensave/config.json`) and state
 //!   directory layout; [`user_config`]: machine settings (`~/.tokensave`).
 //! - [`db`], [`graph`], [`context`], [`resolution`], [`extraction`]: the
@@ -40,9 +41,9 @@
 #![allow(clippy::similar_names)]
 #![allow(clippy::wildcard_imports)]
 
+pub mod blame_engine;
 pub mod branch;
 pub mod branch_meta;
-pub mod blame_engine;
 pub mod cancel;
 pub mod config;
 pub mod context;
@@ -88,7 +89,7 @@ pub mod worktree;
 
 /// Experimental Graphify file interchange.
 pub mod graphify;
-/// Experimental, read-only SCIP index comparison (#1100).
-pub mod scip;
 /// Open Knowledge Format (OKF) bundle validation and export (#858).
 pub mod okf;
+/// Experimental, read-only SCIP index comparison (#1100).
+pub mod scip;

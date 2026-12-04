@@ -13,7 +13,7 @@ use rayon::iter::IndexedParallelIterator;
 /// row as the walker would — preventing the duplicate-row corruption
 /// from #87 where the same physical file showed up as both `src/foo.py`
 /// and `src\foo.py` in the `files` table.
-pub(crate) fn normalize_rel_path(path: &str) -> String {
+pub fn normalize_rel_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
