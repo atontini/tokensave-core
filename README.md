@@ -2,7 +2,7 @@
 
 **The shared Rust engine for intelligent codebase indexing and context retrieval.**
 
-TokenSave Core is the foundational library behind the [TokenSave](https://github.com/aovestdipaperino/tokensave) ecosystem, designed to provide efficient, repository-aware context retrieval for AI-powered development tools.
+TokenSave Core is the foundational library behind the [TokenSave](https://github.com/tokensave-dev/tokensave) ecosystem, designed to provide efficient, repository-aware context retrieval for AI-powered development tools.
 
 Its goal is to reduce unnecessary token consumption, improve context relevance and enable seamless integration with AI agents, local LLM platforms and developer tools.
 
