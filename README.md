@@ -106,7 +106,7 @@ tokensave-core = { path = "../tokensave-core" }
 
 | Project | Description |
 |---|---|
-| [TokenSave](https://github.com/aovestdipaperino/tokensave) | CLI and AI-agent integrations |
+| [TokenSave](https://github.com/tokensave-dev/tokensave-cli) | CLI and AI-agent integrations |
 | [TokenSave Core](https://github.com/tokensave-dev/tokensave-core) | Shared Rust indexing and retrieval engine |
 | [TokenSave Plugins](https://github.com/tokensave-dev/tokensave-plugins) | Plugin development, distribution and integration registry |
 
@@ -144,7 +144,7 @@ Contributions should prioritize:
 ## Community
 
 - [TokenSave Organization](https://github.com/tokensave-dev)
-- [TokenSave Repository](https://github.com/aovestdipaperino/tokensave)
+- [TokenSave Repository](https://github.com/tokensave-dev/tokensave-cli)
 - [Issues and Feature Requests](https://github.com/tokensave-dev/tokensave-core/issues)
 
 ## License
