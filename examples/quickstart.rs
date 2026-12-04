@@ -11,8 +11,8 @@ async fn main() -> tokensave_core::errors::Result<()> {
     let root_arg = std::env::args().nth(1).unwrap_or_else(|| ".".to_owned());
     let root = Path::new(&root_arg);
 
-    // Once per process, only if the host ships in lockstep with the CLI.
-    tokensave_core::host::set_version(tokensave_core::host::CORE_VERSION);
+    // No `host::set_version` call: only the `tokensave` CLI registers its
+    // version. Other hosts stamp `host::DEFAULT_HOST_VERSION`.
 
     // Create `.tokensave/` and build the full index, or open an existing one.
     let project = match TokenSave::open(root).await {

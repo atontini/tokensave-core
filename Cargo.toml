@@ -1,8 +1,9 @@
 [package]
 name = "tokensave-core"
-# Versioned in lockstep with the `tokensave` CLI: the engine stamps
-# `host::version()` (default: this version) into persisted index state.
-version = "7.18.1"
+# Versioned independently of the `tokensave` CLI. The version stamped into
+# persisted index state is `host::version()`, which defaults to
+# `host::DEFAULT_HOST_VERSION`, not to this version.
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.95.0"
 description = "Code intelligence engine behind TokenSave: tree-sitter extraction, reference resolution, a libSQL code graph, graph queries and context assembly"
@@ -11,8 +12,6 @@ repository = "https://github.com/tokensave-dev/tokensave-core"
 readme = "README.md"
 keywords = ["code-intelligence", "knowledge-graph", "tree-sitter", "indexing"]
 categories = ["development-tools"]
-# Not published yet: the API is unstable and the CLI depends on it by path.
-publish = false
 
 [features]
 default = ["full"]

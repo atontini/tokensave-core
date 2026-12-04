@@ -84,8 +84,11 @@ resume. All work is **local only**: nothing is pushed, no PR, no publish.
    dirty sentinel, state dir) and derived the beta channel from it. Inside core
    that would resolve to the core's version, so all such sites now call
    `host::version()`; the CLI calls `host::set_version(env!("CARGO_PKG_VERSION"))`
-   at startup, and core is versioned in lockstep (7.18.1) so the default is
-   identical. A CLI test asserts the lockstep.
+   at startup. The core is versioned independently (0.1.0 is the first
+   crates.io release); the default stamp is `host::DEFAULT_HOST_VERSION`
+   (7.18.1), so unregistered hosts write the same markers as that CLI
+   release. The CLI's lockstep test must become a check that its version is
+   not older than `DEFAULT_HOST_VERSION`.
 5. **`clap`** is an optional core feature (`clap`) that only adds `ValueEnum`
    derives; the CLI enables it. Runtime name parsing no longer needs clap.
 6. **MCP layer stays in the CLI** (protocol, tool schemas, accounting, agent
