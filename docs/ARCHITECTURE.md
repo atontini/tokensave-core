@@ -113,11 +113,13 @@ update channel from that version: prerelease versions use `.tokensave/beta/`.
 decide on forced reindexes, so writer and reader must agree.
 
 - `host::version()` returns the version registered with `host::set_version`,
-  or `CORE_VERSION` when none was registered.
+  or `DEFAULT_HOST_VERSION` (7.18.1, the CLI release whose state format the
+  engine writes) when none was registered.
 - The CLI registers `env!("CARGO_PKG_VERSION")` first thing in `main`.
-- The core is versioned in lockstep with the CLI (7.18.1), so library callers
-  that never register a version (tests, embedders) behave identically.
-  `tests/core_delegation_test.rs` in the CLI asserts the lockstep.
+- The core has its own version (`CORE_VERSION`, starting at 0.1.0),
+  independent of the CLI. It is never stamped into persisted state, so
+  library callers that never register a version (tests, embedders) write the
+  same markers as the CLI release they match.
 
 ## Features
 
@@ -153,5 +155,5 @@ integration, by plugin:
 Plugins that need the engine in-process should depend on `tokensave-core`,
 hold one `TokenSave` per project for the life of the process, and call
 `host::set_version` only if they ship in lockstep with the CLI (otherwise the
-default `CORE_VERSION` is correct). They should not start a second engine per
+default `DEFAULT_HOST_VERSION` is correct). They should not start a second engine per
 request.
