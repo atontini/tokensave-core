@@ -1,0 +1,155 @@
+{
+  "implementation": "engine-bench-baseline",
+  "full_index": {
+    "n": 3,
+    "mean_ms": 11525.786495333334,
+    "p50_ms": 11503.057536,
+    "p95_ms": 11634.950829,
+    "p99_ms": 11634.950829,
+    "min_ms": 11439.351121,
+    "max_ms": 11634.950829
+  },
+  "open_first_ms": 7.494007,
+  "open_warm": {
+    "n": 9,
+    "mean_ms": 6.519522111111111,
+    "p50_ms": 5.766795,
+    "p95_ms": 9.475272,
+    "p99_ms": 9.475272,
+    "min_ms": 5.430628,
+    "max_ms": 9.475272
+  },
+  "graph": {
+    "nodes": 35207,
+    "edges": 58543,
+    "files": 1177
+  },
+  "search": {
+    "n": 600,
+    "mean_ms": 2.0328701466666663,
+    "p50_ms": 1.298337,
+    "p95_ms": 7.324815,
+    "p99_ms": 8.623305,
+    "min_ms": 0.48853099999999994,
+    "max_ms": 12.345115
+  },
+  "search_throughput_qps": 491.2726691724395,
+  "search_digests": {
+    "Database": "43ad466c5dfe4222c31cf55b3e12be076413f072ff52db1f7641cff620ab71ea",
+    "TokenSave": "214a8d35aefb0c37378c63181d8f08d2e5427d982e9c3058451dc4d36fbf2476",
+    "branch": "63853596b724b0a52bb38458b72b2b2ec9d607fb79cc9e3b8b03d1289e7c0520",
+    "callers": "31c6ee30a660bf903267dea20ebbfbbc7dea9bd861e5f1e3c722bb468de3a0ad",
+    "cancel": "84ded3c529cc0d9149a9bd8af58aed0a3a216bbbf24833f51d5a0aa0a85a5c74",
+    "config": "b2a7d85aa576b6f53e80c99c5f717a26b57d544af14166ff68338d5fb733f48f",
+    "context": "99e8c8afee1c0a21f6c1a863868632a50e8f42ddf0aa6a3ee5f76df9119f327d",
+    "edge": "bf6011a6f1050b4c303739b028bd7e45bb15481b5c6e766423974ad82934dfbf",
+    "extract": "f87ba677326c59a3d6505769d652932461a6273c911956d2a96a37d8d77154ef",
+    "graph": "51d1a57982978a5d04d5cc5a82ba4b6666d156b8759a3e98b44607dda9a9262c",
+    "impact": "07578b673477feb13121060f15ee37b485e53aa01251b4c41298ece682d56b86",
+    "language": "d7d975f7a0bcdd9101a7cc76d328069cabf8e02c20d181e8e7fdad7c9547932a",
+    "migration": "961bc9339ae15dbe37e039742ee522b19bfdf10b27b5430583f241ce815063ed",
+    "node": "3efabc22c93a674de7577e378989c797c309a94d0fe7914ef93ca9c92facd954",
+    "parser": "fc77bcdc87687937c29d598daee014f775af168c59946924e18f5c892360c114",
+    "resolve": "adfad02828ced7b443ddb9bc97e074eedaf4f1a42dec3f9acf5220ba8288b888",
+    "search": "1295579f40dfd013d29d86ecbbd9535e7be5f3ec09905dfdc077a70b03cd554d",
+    "sync": "4188f32ab7550b1b1efa0e30c8527f5595e9f342e13ce6f6c8ac402d5cfed77c",
+    "token": "20b720ea2ffaf112dca389097c53be46402835c8a54d729ead986435c9a74bc7",
+    "worktree": "d19743e5a4dd29f33042ce460d0661a7b54ec8c95e1a05a621522973d41c483b"
+  },
+  "concurrent_search": {
+    "n": 1600,
+    "mean_ms": 22.937197986875,
+    "p50_ms": 20.387102000000002,
+    "p95_ms": 50.355850000000004,
+    "p99_ms": 66.28603700000001,
+    "min_ms": 0.5515410000000001,
+    "max_ms": 106.720222
+  },
+  "concurrent_throughput_qps": 345.30377469831325,
+  "callers": {
+    "n": 100,
+    "mean_ms": 1.0079392500000002,
+    "p50_ms": 0.356835,
+    "p95_ms": 4.0919110000000005,
+    "p99_ms": 4.212572000000001,
+    "min_ms": 0.060284000000000004,
+    "max_ms": 4.246414
+  },
+  "callees": {
+    "n": 100,
+    "mean_ms": 0.20414945000000004,
+    "p50_ms": 0.1497,
+    "p95_ms": 0.564228,
+    "p99_ms": 0.574469,
+    "min_ms": 0.052537999999999994,
+    "max_ms": 0.6241019999999999
+  },
+  "impact": {
+    "n": 100,
+    "mean_ms": 6.5410895600000005,
+    "p50_ms": 3.180694,
+    "p95_ms": 20.127494,
+    "p99_ms": 21.930917,
+    "min_ms": 0.41545,
+    "max_ms": 23.246642
+  },
+  "db_node_lookup": {
+    "n": 100,
+    "mean_ms": 0.038493629999999994,
+    "p50_ms": 0.037009,
+    "p95_ms": 0.042249999999999996,
+    "p99_ms": 0.04459,
+    "min_ms": 0.034622,
+    "max_ms": 0.114256
+  },
+  "graph_digest": "904865185230aae70dfef86be6f44bf590be8273f28caf5dae1fd033f83150a7",
+  "context": {
+    "n": 25,
+    "mean_ms": 11.826994080000002,
+    "p50_ms": 10.292707,
+    "p95_ms": 19.409628,
+    "p99_ms": 21.394269,
+    "min_ms": 5.986585,
+    "max_ms": 21.394269
+  },
+  "context_sizes": {
+    "how are cross-file references resolved": {
+      "bytes": 3353,
+      "approx_tokens": 838
+    },
+    "how does incremental sync detect changed files": {
+      "bytes": 1512,
+      "approx_tokens": 378
+    },
+    "how does the MCP server dispatch tool calls": {
+      "bytes": 2340,
+      "approx_tokens": 585
+    },
+    "how is the context for a task assembled and ranked": {
+      "bytes": 3836,
+      "approx_tokens": 959
+    },
+    "where are database migrations applied": {
+      "bytes": 6349,
+      "approx_tokens": 1587
+    }
+  },
+  "context_digests": {
+    "how are cross-file references resolved": "1e2cd1a402dd5e9ddb6fbf47353cca5e2efc495cfeecc260345120ac93840a1f",
+    "how does incremental sync detect changed files": "6ea7e16dfbbfde4636d5b175c03993fe30ba15a8b2ef737fed57ca143e3da0db",
+    "how does the MCP server dispatch tool calls": "35b5aa27eff407f82f1a42c19fa3c795fdfddba7ea3ed8ddf60ce010abceaee2",
+    "how is the context for a task assembled and ranked": "2f2dde41a5134217aa2f84e139dd5ad4afc3fd37d5a281cf961def6e257f9bc5",
+    "where are database migrations applied": "1099a3b7fea1e4c34b5c87ec8ab3c233f8fa0de8a9f5e3e0dfff91ecf808375e"
+  },
+  "incremental_sync_10_files": {
+    "n": 3,
+    "mean_ms": 19849.123529666667,
+    "p50_ms": 19871.6175,
+    "p95_ms": 20002.714797,
+    "p99_ms": 20002.714797,
+    "min_ms": 19673.038292,
+    "max_ms": 20002.714797
+  },
+  "restore_sync_ms": 19806.647365,
+  "noop_sync_ms": 495.52761200000003
+}

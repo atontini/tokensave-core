@@ -1,0 +1,154 @@
+[package]
+name = "tokensave-core"
+# Versioned in lockstep with the `tokensave` CLI: the engine stamps
+# `host::version()` (default: this version) into persisted index state.
+version = "7.18.1"
+edition = "2021"
+rust-version = "1.95.0"
+description = "Code intelligence engine behind TokenSave: tree-sitter extraction, reference resolution, a libSQL code graph, graph queries and context assembly"
+license = "MIT"
+repository = "https://github.com/tokensave-dev/tokensave-core"
+readme = "README.md"
+keywords = ["code-intelligence", "knowledge-graph", "tree-sitter", "indexing"]
+categories = ["development-tools"]
+# Not published yet: the API is unstable and the CLI depends on it by path.
+publish = false
+
+[features]
+default = ["full"]
+
+# Adds `clap::ValueEnum` derives to engine enums for command-line front ends.
+clap = ["dep:clap"]
+
+# Lite tier — always compiled, no feature flag needed:
+# Rust, Go, Java, Scala, TypeScript/JavaScript, Python, C, C++, Kotlin, C#,
+# Swift, Svelte, Astro, Vue
+lite = []
+
+medium = ["lang-dart", "lang-pascal", "lang-php", "lang-ruby", "lang-bash", "lang-protobuf", "lang-powershell", "lang-nix", "lang-vbnet"]
+full = ["medium", "lang-actionscript", "lang-lua", "lang-zig", "lang-objc", "lang-perl", "lang-batch", "lang-fortran", "lang-cobol", "lang-msbasic2", "lang-gwbasic", "lang-qbasic", "lang-dockerfile", "lang-glsl", "lang-wgsl", "lang-hlsl", "lang-metal", "lang-cuda", "lang-markdown", "lang-r", "lang-sql", "lang-julia", "lang-haskell", "lang-ocaml", "lang-clojure", "lang-erlang", "lang-elixir", "lang-fsharp", "lang-fstar", "lang-quint", "lang-toml", "lang-terraform", "lang-lean", "lang-gdscript", "lang-xaml", "lang-mcfunction", "lang-systemverilog", "lang-canvas", "lang-html", "lang-css", "lang-vhdl"]
+
+# Language features (grammars come from tokensave-large-treesitters unless noted).
+# ActionScript is vendored; Terraform uses the direct tree-sitter-hcl dependency.
+lang-actionscript = []
+lang-dart = []
+lang-pascal = []
+lang-php = []
+lang-ruby = [] # Ruby source, ERB and Slim templates share the Ruby grammar.
+lang-bash = []
+lang-protobuf = []
+lang-powershell = []
+lang-nix = []
+lang-vbnet = []
+lang-lua = []
+lang-zig = []
+lang-objc = []
+lang-perl = []
+lang-batch = []
+lang-fortran = []
+lang-cobol = []
+lang-msbasic2 = []
+lang-gwbasic = []
+lang-qbasic = []
+lang-dockerfile = []
+lang-glsl = []
+lang-wgsl = []
+lang-hlsl = ["dep:tree-sitter-hlsl"]
+lang-systemverilog = ["dep:tree-sitter-systemverilog"]
+lang-vhdl = ["dep:tree-sitter-vhdl"]
+lang-metal = []
+lang-cuda = []
+lang-markdown = []
+# Obsidian Canvas: plain JSON, no tree-sitter grammar (#459).
+lang-canvas = []
+lang-r = []
+lang-sql = []
+lang-julia = []
+lang-haskell = []
+lang-ocaml = []
+lang-clojure = []
+lang-erlang = []
+lang-elixir = []
+lang-fsharp = []
+lang-fstar = []
+lang-quint = []
+lang-toml = []
+lang-terraform = ["dep:tree-sitter-hcl"]
+lang-html = [] # The grammar is also used by Vue in lite builds.
+lang-css = ["dep:tree-sitter-css"]
+lang-lean = []
+lang-gdscript = []
+lang-xaml = []
+lang-mcfunction = []
+
+[lib]
+name = "tokensave_core"
+
+[dependencies]
+# Only the local-file engine (`core`); see the CLI manifest for #960.
+libsql = { version = "0.10.0", default-features = false, features = ["core"] }
+tree-sitter = "0.26"
+tree-sitter-language = "0.1"
+tokensave-large-treesitters = "0.5.0"
+clap = { version = "4.6", features = ["derive"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "1"
+yaml-rust2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+thiserror = "2"
+tracing = "0.1"
+sha2 = "0.11"
+glob = "0.3"
+walkdir = "2"
+ignore = "0.4"
+gix = { version = "0.91", default-features = false, features = ["revision", "blob-diff", "sha1"] }
+dirs = "6"
+hex = "0.4"
+tempfile = "3"
+rayon = "1"
+bincode = "1.3"
+getrandom = "0.2"
+memmap2 = "0.9"
+fs2 = "0.4"
+sysinfo = { version = "0.32", default-features = false, features = ["system"] }
+tree-sitter-hlsl = { version = "0.2.0", optional = true }
+tree-sitter-systemverilog = { version = "0.4", optional = true }
+tree-sitter-hcl = { version = "1.1", optional = true }
+tree-sitter-html = "0.23"
+tree-sitter-css = { version = "0.25", optional = true }
+tree-sitter-vhdl = { version = "1.4", optional = true }
+roxmltree = { version = "0.21", default-features = false, features = ["std", "positions"] }
+sqlparser = { version = "0.62", default-features = false, features = ["std", "visitor"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+signal-hook = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_IO"] }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+regex = "1"
+
+# Standalone builds use the same patched libsql as the CLI (#367, #704). When
+# the core is a dependency, the root package's `[patch]` applies instead.
+[patch.crates-io]
+libsql = { path = "vendor/libsql" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
