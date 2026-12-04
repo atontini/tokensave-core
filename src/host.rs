@@ -173,4 +173,3 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
         _ => false,
     }
 }
-

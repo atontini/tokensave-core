@@ -1,6 +1,6 @@
 // Lite — always available (no cfg needed)
 mod astro_extractor;
-pub(crate) mod c_api_macro;
+pub mod c_api_macro;
 mod c_extractor;
 mod cpp_extractor;
 mod csharp_extractor;

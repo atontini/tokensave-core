@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 /// Re-parsing a file off stored coordinates needs the extractor's bytes, not the file's.
-pub(crate) fn source_for_parse<'a>(language_key: &str, source: &'a str) -> Cow<'a, str> {
+pub fn source_for_parse<'a>(language_key: &str, source: &'a str) -> Cow<'a, str> {
     match language_key {
         "c" | "cpp" => blank_declaration_macros(source).map_or(Cow::Borrowed(source), Cow::Owned),
         _ => Cow::Borrowed(source),

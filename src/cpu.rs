@@ -68,7 +68,7 @@ impl CpuUsage {
     /// Execute a synchronous parallel phase in the shared profile pool.
     /// Nested Rayon operations inherit this pool. Never hold its context across
     /// an async suspension or change the global Rayon pool used by callers.
-    pub(crate) fn run<T: Send>(self, work: impl FnOnce() -> T + Send) -> Result<T> {
+    pub fn run<T: Send>(self, work: impl FnOnce() -> T + Send) -> Result<T> {
         let slot = match self {
             Self::Low => &LOW,
             Self::Balanced => &BALANCED,

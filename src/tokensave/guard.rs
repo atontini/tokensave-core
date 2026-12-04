@@ -134,7 +134,7 @@ impl TokenSave {
 /// transient window in which `index_all` has cleared the graph tables but
 /// not yet repopulated them, so an empty graph can be reported as "rebuild
 /// in progress" instead of being presented as the true index state (#267).
-pub(crate) fn sync_in_progress(project_root: &Path) -> bool {
+pub fn sync_in_progress(project_root: &Path) -> bool {
     let lock_path = sync_lock_path(project_root);
     std::fs::read_to_string(&lock_path)
         .ok()
