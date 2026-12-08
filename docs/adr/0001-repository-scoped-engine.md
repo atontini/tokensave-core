@@ -201,10 +201,13 @@ without advisory-lock differences.
 
 - An interrupted write leaves the dirty sentinel. The next open checks
   integrity and refuses destructive recovery. This behavior is unchanged.
-- An interrupted *initialization* must leave either nothing or a complete
-  index. #34 makes automatic initialization build the database under a
-  temporary name and rename it into place only after a successful index,
-  and seed copies follow the same rule.
+- An interrupted *initialization* must never pass for a complete index.
+  #34 keeps the PID-checked `init.lock` in place until the index is
+  complete, so the lock marks unfinished work:
+  - When the next caller finds a dead holder, it completes the index with a
+    sync.
+  - A build that fails deletes its database.
+  - A seed copy is a `VACUUM INTO` snapshot, renamed into place.
 
 ### Security boundaries
 
