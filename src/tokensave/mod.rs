@@ -289,6 +289,28 @@ impl TokenSave {
     }
 
     async fn open_with(project_root: &Path, rebuild_failed_migration: bool) -> Result<Self> {
+        let auto_track_env = std::env::var("TOKENSAVE_AUTO_TRACK").ok();
+        Self::open_with_auto_track_env(
+            project_root,
+            rebuild_failed_migration,
+            auto_track_env.as_deref(),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn open_for_test(
+        project_root: &Path,
+        auto_track_env: Option<&str>,
+    ) -> Result<Self> {
+        Self::open_with_auto_track_env(project_root, false, auto_track_env).await
+    }
+
+    async fn open_with_auto_track_env(
+        project_root: &Path,
+        rebuild_failed_migration: bool,
+        auto_track_env: Option<&str>,
+    ) -> Result<Self> {
         let config = load_config(project_root)?;
         let tokensave_dir = get_tokensave_dir(project_root);
         let active_branch = branch::current_branch(project_root);
@@ -330,8 +352,11 @@ impl TokenSave {
         // never fail open() on this. Gated by config.auto_track (on by default,
         // #922), overridable per-run via TOKENSAVE_AUTO_TRACK; the
         // post-checkout hook applies the same gate.
-        let auto_track =
-            crate::config::env_bool_override("TOKENSAVE_AUTO_TRACK", config.auto_track);
+        let auto_track = crate::config::env_bool_override_from(
+            "TOKENSAVE_AUTO_TRACK",
+            auto_track_env,
+            config.auto_track,
+        );
         let mut auto_track_error = None;
         if auto_track {
             if let Some(b) = active_branch.as_deref() {
