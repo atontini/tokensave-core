@@ -297,15 +297,23 @@ fn default_max_auto_sync_files() -> usize {
 /// (`0`, `false`, `no`, `off`, or empty); absence falls back to `config_value`.
 /// This is the convention `TOKENSAVE_AUTO_TRACK` established.
 pub fn env_bool_override(var: &str, config_value: bool) -> bool {
-    let (value, source) = match std::env::var(var) {
-        Ok(v) => (
+    env_bool_override_from(var, std::env::var(var).ok().as_deref(), config_value)
+}
+
+pub(crate) fn env_bool_override_from(
+    var: &str,
+    env_value: Option<&str>,
+    config_value: bool,
+) -> bool {
+    let (value, source) = match env_value {
+        Some(v) => (
             !matches!(
                 v.trim().to_ascii_lowercase().as_str(),
                 "0" | "false" | "no" | "off" | ""
             ),
             "environment",
         ),
-        Err(_) => (config_value, "configured_value"),
+        None => (config_value, "configured_value"),
     };
     use crate::debug_log::{event, Level};
     event(Level::Debug, "config", "boolean_setting", || match var {
@@ -1592,6 +1600,29 @@ mod tests {
         // Absent → the config value wins, in both directions.
         assert!(env_bool_override("TOKENSAVE_UNSET_TEST_VAR_XYZ", true));
         assert!(!env_bool_override("TOKENSAVE_UNSET_TEST_VAR_XYZ", false));
+        assert!(super::env_bool_override_from(
+            "TOKENSAVE_AUTO_TRACK",
+            None,
+            true
+        ));
+        assert!(!super::env_bool_override_from(
+            "TOKENSAVE_AUTO_TRACK",
+            None,
+            false
+        ));
+
+        for falsey in ["0", "false", "FALSE", "no", "NO", "off", "OFF", "", "  "] {
+            assert!(
+                !super::env_bool_override_from("TOKENSAVE_AUTO_TRACK", Some(falsey), true),
+                "expected {falsey:?} to disable auto_track"
+            );
+        }
+        for truthy in ["1", "true", "TRUE", "yes", "on", "enabled"] {
+            assert!(
+                super::env_bool_override_from("TOKENSAVE_AUTO_TRACK", Some(truthy), false),
+                "expected {truthy:?} to enable auto_track"
+            );
+        }
     }
 }
 

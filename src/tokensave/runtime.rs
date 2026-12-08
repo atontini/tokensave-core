@@ -10,6 +10,19 @@ use tokio::sync::{Mutex, MutexGuard};
 pub struct BranchRuntime {
     current: Mutex<Option<Arc<TokenSave>>>,
     lock_wait: SyncLockWaitPolicy,
+    #[cfg(test)]
+    auto_track_env: AutoTrackEnv,
+}
+
+/// Where a test runtime reads `TOKENSAVE_AUTO_TRACK` from.
+#[cfg(test)]
+#[derive(Default)]
+enum AutoTrackEnv {
+    /// The process environment, as in production.
+    #[default]
+    Process,
+    /// A fixed value (`None` = unset), isolated from the ambient environment.
+    Fixed(Option<String>),
 }
 
 /// The graph a local request uses, held until dispatch completes.
@@ -44,13 +57,40 @@ impl BranchLease<'_> {
 }
 
 impl BranchRuntime {
-    /// A runtime that waits `lock_wait` for a peer's sync lock.
+    /// A runtime isolated from ambient `TOKENSAVE_AUTO_TRACK`, waiting
+    /// `lock_wait` for a peer's sync lock.
     #[cfg(test)]
     fn with_lock_wait(lock_wait: SyncLockWaitPolicy) -> Self {
         Self {
             current: Mutex::default(),
             lock_wait,
+            auto_track_env: AutoTrackEnv::Fixed(None),
         }
+    }
+
+    /// A runtime isolated from ambient `TOKENSAVE_AUTO_TRACK` with default
+    /// lock-wait bounds.
+    #[cfg(test)]
+    fn isolated() -> Self {
+        Self::with_auto_track_env(None)
+    }
+
+    /// A runtime using an explicit `TOKENSAVE_AUTO_TRACK` override for tests.
+    #[cfg(test)]
+    fn with_auto_track_env(auto_track_env: Option<&str>) -> Self {
+        Self {
+            current: Mutex::default(),
+            lock_wait: SyncLockWaitPolicy::default(),
+            auto_track_env: AutoTrackEnv::Fixed(auto_track_env.map(str::to_owned)),
+        }
+    }
+
+    async fn open_project(&self, root: &Path) -> Result<TokenSave> {
+        #[cfg(test)]
+        if let AutoTrackEnv::Fixed(ref value) = self.auto_track_env {
+            return TokenSave::open_for_test(root, value.as_deref()).await;
+        }
+        TokenSave::open(root).await
     }
 
     /// Resolve the working tree afresh, including linked worktrees whose `.git`
@@ -104,7 +144,7 @@ impl BranchRuntime {
             return Ok(lease);
         }
 
-        let next = TokenSave::open(root).await?;
+        let next = self.open_project(root).await?;
         let mut outcome = RefreshOutcome::Refreshed;
         // Never synchronize an ancestor/default fallback with another branch's
         // source. Detached HEAD retains the established default-index policy.
@@ -197,6 +237,7 @@ mod tests {
 
     fn git(root: &Path, args: &[&str]) {
         let output = Command::new("git")
+            .args(["-c", "core.hooksPath="])
             .args(args)
             .current_dir(root)
             .env("GIT_AUTHOR_NAME", "Test")
@@ -212,6 +253,10 @@ mod tests {
         );
     }
 
+    async fn open_isolated(root: &Path) -> TokenSave {
+        TokenSave::open_for_test(root, None).await.unwrap()
+    }
+
     async fn project(root: &Path) -> TokenSave {
         git(root, &["init", "-b", "main"]);
         std::fs::write(root.join(".gitignore"), ".tokensave/\n").unwrap();
@@ -223,7 +268,7 @@ mod tests {
         let mut config = load_config(root).unwrap();
         config.auto_track = true;
         save_config(root, &config).unwrap();
-        TokenSave::open(root).await.unwrap()
+        open_isolated(root).await
     }
 
     /// Short wait bounds so lock-timeout tests stay fast.
@@ -316,8 +361,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _initial = project(tmp.path()).await;
         switch_to_feature(tmp.path());
-        let peer = TokenSave::open(tmp.path()).await.unwrap();
-        let next = TokenSave::open(tmp.path()).await.unwrap();
+        let peer = open_isolated(tmp.path()).await;
+        let next = open_isolated(tmp.path()).await;
         assert_eq!(next.active_branch(), Some("feature"));
         let sync_lock = try_acquire_sync_lock(tmp.path()).unwrap();
         let peer = tokio::spawn(async move {
@@ -382,7 +427,7 @@ mod tests {
     async fn round_trip_tracks_and_syncs_without_polluting_parent() {
         let tmp = tempfile::tempdir().unwrap();
         let initial = project(tmp.path()).await;
-        let runtime = BranchRuntime::default();
+        let runtime = BranchRuntime::isolated();
         git(tmp.path(), &["checkout", "-b", "feature"]);
         std::fs::remove_file(tmp.path().join("base.rs")).unwrap();
         std::fs::write(tmp.path().join("feature.rs"), "fn feature() {}\n").unwrap();
@@ -478,9 +523,9 @@ mod tests {
         let mut config = load_config(&wt).unwrap();
         config.auto_track = true;
         save_config(&wt, &config).unwrap();
-        let linked = TokenSave::open(&wt).await.unwrap();
+        let linked = open_isolated(&wt).await;
         git(&wt, &["checkout", "-b", "linked-next"]);
-        let runtime = BranchRuntime::default();
+        let runtime = BranchRuntime::isolated();
         let lease = runtime.lease(&linked).await.unwrap();
         assert_eq!(lease.graph().unwrap().active_branch(), Some("linked-next"));
         assert_eq!(original.active_branch(), Some("main"));
@@ -498,7 +543,7 @@ mod tests {
         save_config(tmp.path(), &config).unwrap();
         git(tmp.path(), &["checkout", "-b", "untracked"]);
         std::fs::write(tmp.path().join("new.rs"), "fn new() {}\n").unwrap();
-        let runtime = BranchRuntime::default();
+        let runtime = BranchRuntime::isolated();
         let lease = runtime.lease(&initial).await.unwrap();
         let fallback = lease.graph().unwrap();
         assert_eq!(fallback.active_branch(), Some("untracked"));
@@ -512,6 +557,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_track_env_override_controls_runtime_tracking_precedence() {
+        // Explicit falsey env override disables auto-tracking even when config enables it.
+        let tmp = tempfile::tempdir().unwrap();
+        let initial = project(tmp.path()).await;
+        git(tmp.path(), &["checkout", "-b", "env-disabled"]);
+        std::fs::write(tmp.path().join("new.rs"), "fn new() {}\n").unwrap();
+        let disabled_runtime = BranchRuntime::with_auto_track_env(Some("0"));
+        let lease = disabled_runtime.lease(&initial).await.unwrap();
+        let fallback = lease.graph().unwrap();
+        assert_eq!(fallback.active_branch(), Some("env-disabled"));
+        assert!(fallback.fallback_warning.is_some());
+        assert!(fallback.db.get_file("new.rs").await.unwrap().is_none());
+        assert!(
+            !branch_meta::load_branch_meta(&get_tokensave_dir(tmp.path()))
+                .unwrap()
+                .is_tracked("env-disabled")
+        );
+        drop(lease);
+
+        // Explicit truthy env override enables auto-tracking even when config disables it.
+        let mut config = load_config(tmp.path()).unwrap();
+        config.auto_track = false;
+        save_config(tmp.path(), &config).unwrap();
+        let enabled_runtime = BranchRuntime::with_auto_track_env(Some("1"));
+        let lease = enabled_runtime.lease(&initial).await.unwrap();
+        let tracked = lease.graph().unwrap();
+        assert_eq!(tracked.active_branch(), Some("env-disabled"));
+        assert!(tracked.fallback_warning.is_none());
+        assert!(tracked.db.get_file("new.rs").await.unwrap().is_some());
+        assert!(
+            branch_meta::load_branch_meta(&get_tokensave_dir(tmp.path()))
+                .unwrap()
+                .is_tracked("env-disabled")
+        );
+    }
+
+    #[tokio::test]
+    async fn default_runtime_reads_process_auto_track_env_in_isolated_subprocesses() {
+        const CHILD_MODE_VAR: &str = "TOKENSAVE_TEST_RUNTIME_SUBPROCESS";
+        const TEST_NAME: &str =
+            "tokensave::runtime::tests::default_runtime_reads_process_auto_track_env_in_isolated_subprocesses";
+
+        if let Ok(mode) = std::env::var(CHILD_MODE_VAR) {
+            let tmp = tempfile::tempdir().unwrap();
+            git(tmp.path(), &["init", "-b", "main"]);
+            std::fs::write(tmp.path().join(".gitignore"), ".tokensave/\n").unwrap();
+            std::fs::write(tmp.path().join("base.rs"), "fn base() {}\n").unwrap();
+            git(tmp.path(), &["add", "."]);
+            git(tmp.path(), &["commit", "-m", "base"]);
+            let cg = TokenSave::init(tmp.path()).await.unwrap();
+            cg.sync().await.unwrap();
+            let mut config = load_config(tmp.path()).unwrap();
+            config.auto_track = mode == "env_off";
+            save_config(tmp.path(), &config).unwrap();
+            let initial = TokenSave::open(tmp.path()).await.unwrap();
+
+            git(tmp.path(), &["checkout", "-b", "untracked"]);
+            std::fs::write(tmp.path().join("new.rs"), "fn new() {}\n").unwrap();
+            let runtime = BranchRuntime::default();
+            let lease = runtime.lease(&initial).await.unwrap();
+            let served = lease.graph().unwrap();
+            assert_eq!(served.active_branch(), Some("untracked"));
+
+            match mode.as_str() {
+                "config_off" | "env_off" => {
+                    assert!(served.fallback_warning.is_some());
+                    assert!(served.db.get_file("new.rs").await.unwrap().is_none());
+                    assert!(
+                        !branch_meta::load_branch_meta(&get_tokensave_dir(tmp.path()))
+                            .unwrap()
+                            .is_tracked("untracked")
+                    );
+                }
+                "env_on" => {
+                    assert!(served.fallback_warning.is_none());
+                    assert!(served.db.get_file("new.rs").await.unwrap().is_some());
+                    assert!(
+                        branch_meta::load_branch_meta(&get_tokensave_dir(tmp.path()))
+                            .unwrap()
+                            .is_tracked("untracked")
+                    );
+                }
+                other => panic!("unexpected subprocess mode: {other}"),
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        for (mode, auto_track_env) in [
+            ("config_off", None),
+            ("env_off", Some("0")),
+            ("env_on", Some("1")),
+        ] {
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_MODE_VAR, mode);
+            match auto_track_env {
+                Some(val) => {
+                    cmd.env("TOKENSAVE_AUTO_TRACK", val);
+                }
+                None => {
+                    cmd.env_remove("TOKENSAVE_AUTO_TRACK");
+                }
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "subprocess mode {mode} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn sync_bounds_refuse_transition_then_allow_retry_after_explicit_sync() {
         let tmp = tempfile::tempdir().unwrap();
         let initial = project(tmp.path()).await;
@@ -522,9 +682,9 @@ mod tests {
         for file in ["one.rs", "two.rs"] {
             std::fs::write(tmp.path().join(file), "fn added() {}\n").unwrap();
         }
-        let runtime = BranchRuntime::default();
+        let runtime = BranchRuntime::isolated();
         assert!(runtime.lease(&initial).await.is_err());
-        let explicit = TokenSave::open(tmp.path()).await.unwrap();
+        let explicit = open_isolated(tmp.path()).await;
         explicit.sync().await.unwrap();
         let lease = runtime.lease(&initial).await.unwrap();
         assert_eq!(lease.graph().unwrap().active_branch(), Some("large-change"));
@@ -538,7 +698,7 @@ mod tests {
         config.max_auto_sync_files = 2;
         save_config(tmp.path(), &config).unwrap();
         switch_to_feature(tmp.path());
-        let runtime = BranchRuntime::default();
+        let runtime = BranchRuntime::isolated();
         let lease = runtime.lease(&initial).await.unwrap();
         assert!(lease.is_switched());
         assert!(lease.freshness_warning().is_none());
@@ -548,7 +708,7 @@ mod tests {
         for i in 0..5 {
             std::fs::write(tmp.path().join(format!("more{i}.rs")), "fn more() {}\n").unwrap();
         }
-        let feature = TokenSave::open(tmp.path()).await.unwrap();
+        let feature = open_isolated(tmp.path()).await;
         feature.db.set_metadata("last_sync_at", "1").await.unwrap();
         drop(feature);
         let lease = runtime.lease(&initial).await.unwrap();
@@ -567,7 +727,7 @@ mod tests {
         drop(lease);
 
         // An explicit sync completes it, and the warning goes away.
-        let explicit = TokenSave::open(tmp.path()).await.unwrap();
+        let explicit = open_isolated(tmp.path()).await;
         explicit.sync().await.unwrap();
         explicit.db.set_metadata("last_sync_at", "1").await.unwrap();
         drop(explicit);
@@ -579,16 +739,16 @@ mod tests {
     async fn legacy_and_detached_contexts_keep_existing_policy() {
         let tmp = tempfile::tempdir().unwrap();
         let initial = project(tmp.path()).await;
-        let runtime = BranchRuntime::default();
+        let runtime = BranchRuntime::isolated();
         git(tmp.path(), &["checkout", "--detach"]);
         let lease = runtime.lease(&initial).await.unwrap();
         assert_eq!(lease.graph().unwrap().active_branch(), None);
         assert!(lease.graph().unwrap().fallback_warning.is_some());
         drop(lease);
         std::fs::remove_file(get_tokensave_dir(tmp.path()).join("branch-meta.json")).unwrap();
-        let legacy = TokenSave::open(tmp.path()).await.unwrap();
+        let legacy = open_isolated(tmp.path()).await;
         git(tmp.path(), &["checkout", "-b", "legacy"]);
-        let runtime = BranchRuntime::default();
+        let runtime = BranchRuntime::isolated();
         assert!(!runtime.lease(&legacy).await.unwrap().is_switched());
     }
 }
