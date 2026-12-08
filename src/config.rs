@@ -198,6 +198,18 @@ pub struct TokenSaveConfig {
     /// session that hit it.
     #[serde(default)]
     pub strict_tree: bool,
+    /// Serve this index to linked Git worktrees of the same repository that
+    /// have no index of their own (#35). Defaults to `false`: each checkout
+    /// is answered only from its own index, and a worktree without one is
+    /// reported as uninitialized so that it gets its own.
+    ///
+    /// Opting in restores the shared layout, in which a worktree nested in
+    /// this checkout, or an external one found through
+    /// [`crate::worktree::shared_index_root`], reads this index. Hosts attach
+    /// the borrowed-index notice to every such answer, so its provenance
+    /// stays visible, and `strict_tree` can still refuse it.
+    #[serde(default)]
+    pub share_with_worktrees: bool,
     /// Ceiling on how many files a single *automatic* sync will take on
     /// before refusing (#396, #393). `0` disables the check.
     ///
@@ -372,6 +384,7 @@ impl Default for TokenSaveConfig {
             enable_scip: false,
             auto_gc: false,
             strict_tree: false,
+            share_with_worktrees: false,
             max_auto_sync_files: default_max_auto_sync_files(),
             report_savings: default_report_savings(),
             artifact_extensions: default_artifact_extensions(),
@@ -541,6 +554,7 @@ fn log_config(config: &TokenSaveConfig, source: &'static str) {
             "source": source,
             "log_level": config.log_level.map(crate::debug_log::Level::name),
             "strict_tree": config.strict_tree,
+            "share_with_worktrees": config.share_with_worktrees,
             "max_auto_sync_files": config.max_auto_sync_files,
         })
     });
@@ -904,9 +918,11 @@ pub enum ProjectDiscovery {
 /// `.git` directory, or a submodule's `.git` file), a project above it is used
 /// only when that project is not itself inside a git repository — a plain
 /// workspace folder that indexes several checkouts — never when it belongs to
-/// an outer repository. A linked worktree's `.git` file is not a boundary: a
-/// worktree nested in its main checkout keeps borrowing that index, which the
-/// borrowed-worktree notice (#312) then reports.
+/// an outer repository. A linked worktree is a boundary too (#35): a worktree
+/// nested in its main checkout is reported as uninitialized at its own root
+/// instead of being answered from another checkout's index, unless that
+/// checkout sets [`TokenSaveConfig::share_with_worktrees`]. A borrowed index
+/// is then reported by the borrowed-worktree notice (#312).
 ///
 /// Costs a few `stat` calls per ancestor and never spawns `git`.
 pub fn discover_project(start: &Path) -> ProjectDiscovery {
@@ -943,6 +959,7 @@ pub fn holds_project_index_from(dir: &Path, home: Option<&Path>) -> bool {
 fn discover_project_from(start: &Path, home: Option<&Path>) -> ProjectDiscovery {
     let mut git_root: Option<PathBuf> = None;
     let mut crossed_repository = false;
+    let mut crossed_worktree = false;
     for dir in start.ancestors() {
         let tokensave_dir = get_tokensave_dir(dir);
         let found = if holds_project_index_from(dir, home) {
@@ -953,7 +970,13 @@ fn discover_project_from(start: &Path, home: Option<&Path>) -> ProjectDiscovery 
             None
         };
         if let Some(found) = found {
-            if crossed_repository && dir.ancestors().any(|d| git_marker(d).is_some()) {
+            let in_repository = || dir.ancestors().any(|d| git_marker(d).is_some());
+            if crossed_repository && in_repository() {
+                break;
+            }
+            // #35: a linked worktree is answered from its own index only,
+            // unless the checkout around it shares its index explicitly.
+            if crossed_worktree && in_repository() && !shares_with_worktrees(dir) {
                 break;
             }
             return found;
@@ -962,12 +985,24 @@ fn discover_project_from(start: &Path, home: Option<&Path>) -> ProjectDiscovery 
             if git_root.is_none() {
                 git_root = Some(dir.to_path_buf());
             }
-            if marker != GitMarker::LinkedWorktree {
+            if marker == GitMarker::LinkedWorktree {
+                crossed_worktree = true;
+            } else {
                 crossed_repository = true;
             }
         }
     }
     ProjectDiscovery::Uninitialized { git_root }
+}
+
+/// Whether the project at `root` sets `share_with_worktrees`. Reads only that
+/// key, so a config that fails to load for another reason counts as `false`.
+pub(crate) fn shares_with_worktrees(root: &Path) -> bool {
+    fs::read_to_string(get_config_path(root))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|config| config.get("share_with_worktrees")?.as_bool())
+        .unwrap_or(false)
 }
 
 /// What a directory's `.git` entry says about it.
@@ -1012,10 +1047,10 @@ pub(crate) fn is_nested_checkout_root(dir: &Path) -> bool {
 /// The root of the linked worktree that `start` is in, when the project that
 /// owns `start` is the index of the checkout around that worktree.
 ///
-/// A linked worktree's `.git` file is not a boundary for [`discover_project`],
-/// so a worktree nested in its main checkout borrows the index of that
-/// checkout. This function reports that case with file checks only, and it
-/// does not start a `git` process.
+/// A worktree nested in its main checkout borrows the index of that checkout
+/// only when the checkout sets [`TokenSaveConfig::share_with_worktrees`]
+/// (#35). This function reports that case with file checks only, and it does
+/// not start a `git` process.
 ///
 /// Returns `None` when the worktree has an index of its own, when `start` is
 /// not below a linked worktree root, and when the project is a plain folder
@@ -1597,10 +1632,40 @@ mod tests {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+mod share_with_worktrees_tests {
+    use super::{load_config, save_config, shares_with_worktrees, TokenSaveConfig};
+
+    /// Configs written before #35 have no key and get the strict default;
+    /// an explicit choice survives a save and load.
+    #[test]
+    fn missing_key_means_strict_and_explicit_choice_round_trips() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        assert!(!TokenSaveConfig::default().share_with_worktrees);
+        assert!(!shares_with_worktrees(root), "no config");
+        let mut config = TokenSaveConfig::default();
+        save_config(root, &config).unwrap();
+        let text = std::fs::read_to_string(super::get_config_path(root)).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        json.as_object_mut().unwrap().remove("share_with_worktrees");
+        std::fs::write(super::get_config_path(root), json.to_string()).unwrap();
+        assert!(!load_config(root).unwrap().share_with_worktrees);
+        assert!(!shares_with_worktrees(root));
+
+        config.share_with_worktrees = true;
+        save_config(root, &config).unwrap();
+        assert!(load_config(root).unwrap().share_with_worktrees);
+        assert!(shares_with_worktrees(root));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod discovery_tests {
     use super::{
-        borrowed_worktree_root_from, discover_project_from, get_tokensave_dir,
-        git_hook_sync_root_from, holds_project_index_from, ProjectDiscovery, CONFIG_FILENAME,
+        borrowed_worktree_root_from, discover_project_from, get_config_path, get_tokensave_dir,
+        git_hook_sync_root_from, holds_project_index_from, shares_with_worktrees, ProjectDiscovery,
+        CONFIG_FILENAME,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1623,6 +1688,11 @@ mod discovery_tests {
 
     fn init_repo(dir: &Path) {
         fs::create_dir_all(dir.join(".git")).unwrap();
+    }
+
+    /// Opts the project at `dir` into sharing its index with worktrees.
+    fn share_with_worktrees(dir: &Path) {
+        fs::write(get_config_path(dir), r#"{"share_with_worktrees": true}"#).unwrap();
     }
 
     fn discover(start: &Path) -> ProjectDiscovery {
@@ -1734,19 +1804,52 @@ mod discovery_tests {
     }
 
     #[test]
-    fn linked_worktree_nested_in_its_main_checkout_borrows_the_main_index() {
+    fn linked_worktree_nested_in_its_main_checkout_does_not_borrow_by_default() {
         let tmp = TempDir::new().unwrap();
         let main = tmp.path().to_path_buf();
         init_repo(&main);
         init_project(&main);
-        let worktree = mkdirs(&main, &[".worktrees", "feature"]);
-        let gitdir = main.join(".git").join("worktrees").join("feature");
-        fs::write(
-            worktree.join(".git"),
-            format!("gitdir: {}\n", gitdir.display()),
-        )
-        .unwrap();
+        let worktree = nested_worktree(&main, &[".worktrees", "feature"]);
+        let start = mkdirs(&worktree, &["src"]);
+        for dir in [&worktree, &start] {
+            assert_eq!(
+                discover(dir),
+                ProjectDiscovery::Uninitialized {
+                    git_root: Some(worktree.clone())
+                }
+            );
+        }
+        // A config that fails to load for another reason does not opt in.
+        fs::write(get_config_path(&main), "{not json").unwrap();
+        assert!(!shares_with_worktrees(&main));
+        assert_eq!(
+            discover(&start),
+            ProjectDiscovery::Uninitialized {
+                git_root: Some(worktree)
+            }
+        );
+    }
+
+    #[test]
+    fn linked_worktree_nested_in_its_main_checkout_borrows_when_shared() {
+        let tmp = TempDir::new().unwrap();
+        let main = tmp.path().to_path_buf();
+        init_repo(&main);
+        init_project(&main);
+        share_with_worktrees(&main);
+        let worktree = nested_worktree(&main, &[".worktrees", "feature"]);
         assert_eq!(discover(&worktree), ProjectDiscovery::Initialized(main));
+    }
+
+    #[test]
+    fn main_checkout_is_unaffected_by_strict_worktree_discovery() {
+        let tmp = TempDir::new().unwrap();
+        let main = tmp.path().to_path_buf();
+        init_repo(&main);
+        init_project(&main);
+        nested_worktree(&main, &[".worktrees", "feature"]);
+        let start = mkdirs(&main, &["src"]);
+        assert_eq!(discover(&start), ProjectDiscovery::Initialized(main));
     }
 
     #[test]
@@ -1777,11 +1880,24 @@ mod discovery_tests {
     }
 
     #[test]
-    fn nested_worktree_without_an_index_borrows_the_main_index() {
+    fn nested_worktree_without_an_index_borrows_nothing_by_default() {
         let tmp = TempDir::new().unwrap();
         let main = tmp.path().to_path_buf();
         init_repo(&main);
         init_project(&main);
+        let worktree = nested_worktree(&main, &[".worktrees", "feature"]);
+        let start = mkdirs(&worktree, &["src"]);
+        assert_eq!(borrowed_worktree_root_from(&worktree, None), None);
+        assert_eq!(borrowed_worktree_root_from(&start, None), None);
+    }
+
+    #[test]
+    fn nested_worktree_without_an_index_borrows_the_shared_main_index() {
+        let tmp = TempDir::new().unwrap();
+        let main = tmp.path().to_path_buf();
+        init_repo(&main);
+        init_project(&main);
+        share_with_worktrees(&main);
         let worktree = nested_worktree(&main, &[".worktrees", "feature"]);
         let start = mkdirs(&worktree, &["src"]);
         assert_eq!(

@@ -16,6 +16,11 @@
 //! Detection is best-effort: when git is unavailable or the path isn't a
 //! repo, it reports "no mismatch" and callers carry on unchanged.
 //!
+//! Since #35, discovery no longer borrows implicitly: a linked worktree is
+//! answered from its own index unless the checkout whose index it would
+//! borrow sets `share_with_worktrees`. [`CheckoutIdentity`] names the
+//! repository and the checkout a path belongs to (ADR 0001).
+//!
 //! Ported from `codegraph/src/sync/worktree.ts` (#312).
 
 use std::path::{Path, PathBuf};
@@ -63,8 +68,9 @@ pub fn git_worktree_root(dir: &Path) -> Option<PathBuf> {
 /// The upward `.tokensave/` walk only reaches the main checkout's index when
 /// the worktree is nested inside it. Worktree managers that place checkouts
 /// elsewhere (e.g. `~/workspaces/<repo>/<branch>/`) leave the walk with
-/// nothing to find, so `serve` uses this to locate the main checkout's index
-/// the way a nested worktree would have found it.
+/// nothing to find. [`shared_index_root`] uses this to locate the main
+/// checkout's index the way a nested worktree would find it, when that index
+/// is shared explicitly.
 pub fn main_checkout_counterpart(dir: &Path) -> Option<PathBuf> {
     let worktree_root = git_worktree_root(dir)?;
     let output = Command::new("git")
@@ -87,12 +93,101 @@ pub fn main_checkout_counterpart(dir: &Path) -> Option<PathBuf> {
         return None;
     }
     let main_root = common.parent()?.to_path_buf();
-    if main_root == worktree_root {
+    if same_path(&main_root, &worktree_root) {
         return None;
     }
     let dir = realpath(dir)?;
     let relative = dir.strip_prefix(&worktree_root).ok()?;
     Some(main_root.join(relative))
+}
+
+/// The repository and the checkout that a path belongs to (#35, ADR 0001).
+///
+/// - `repository` is the canonical Git common directory. It is shared by the
+///   main checkout and every linked worktree, and differs between clones.
+/// - `checkout` is the canonical working-tree root. It differs for every
+///   checkout and never depends on the branch, so a detached `HEAD` has one
+///   too.
+///
+/// Both paths go through [`crate::state_dir::canonical_root`]: symlinks are
+/// resolved and, on Windows, the `\\?\` prefix is removed. Equality uses
+/// [`crate::state_dir::project_key`], so on Windows paths that differ only in
+/// case or in that prefix name the same checkout.
+#[derive(Debug, Clone)]
+pub struct CheckoutIdentity {
+    /// The canonical Git common directory.
+    pub repository: PathBuf,
+    /// The canonical root of the working tree.
+    pub checkout: PathBuf,
+}
+
+impl CheckoutIdentity {
+    /// The identity of the checkout that `dir` is in. `None` outside a Git
+    /// working tree (including a bare repository) or when `git` cannot run.
+    /// Starts one `git` process, in `dir`, which must be trusted: git reads
+    /// the configuration of the repository it runs in.
+    pub fn resolve(dir: &Path) -> Option<Self> {
+        let output = Command::new("git")
+            .args(["rev-parse", "--show-toplevel", "--git-common-dir"])
+            .current_dir(dir)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        let checkout = PathBuf::from(lines.next()?);
+        let common = PathBuf::from(lines.next()?);
+        let common = if common.is_absolute() {
+            common
+        } else {
+            dir.join(common)
+        };
+        Some(Self {
+            repository: crate::state_dir::canonical_root(&common),
+            checkout: crate::state_dir::canonical_root(&checkout),
+        })
+    }
+
+    /// Whether `other` is a checkout of the same repository (the main
+    /// checkout or any linked worktree; never a separate clone).
+    pub fn same_repository(&self, other: &Self) -> bool {
+        same_path(&self.repository, &other.repository)
+    }
+
+    /// Whether `root` is this checkout's working-tree root.
+    pub fn is_checkout_root(&self, root: &Path) -> bool {
+        same_path(&self.checkout, root)
+    }
+}
+
+impl PartialEq for CheckoutIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_repository(other) && same_path(&self.checkout, &other.checkout)
+    }
+}
+
+impl Eq for CheckoutIdentity {}
+
+/// Whether two paths name the same file system location, after the same
+/// canonicalization and case rules as [`CheckoutIdentity`].
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    crate::state_dir::project_key(a) == crate::state_dir::project_key(b)
+}
+
+/// The project whose index a linked worktree outside its main checkout may
+/// read, when that project shares its index explicitly (#35).
+///
+/// Maps `dir` to the main checkout ([`main_checkout_counterpart`]) and
+/// discovers the project there. The answer is `None` unless that project
+/// sets `share_with_worktrees`, so hosts never serve another checkout's index
+/// implicitly. Hosts that use the answer attach the borrowed-index notice, so
+/// the provenance of every result stays visible.
+pub fn shared_index_root(dir: &Path) -> Option<PathBuf> {
+    let counterpart = main_checkout_counterpart(dir)?;
+    let root = crate::config::discover_project_root(&counterpart)?;
+    crate::config::shares_with_worktrees(&root).then_some(root)
 }
 
 /// Detect when `start_path` lives in one git working tree but the resolved
@@ -111,14 +206,17 @@ pub fn detect_worktree_index_mismatch(
 ) -> Option<WorktreeIndexMismatch> {
     let worktree_root = git_worktree_root(start_path)?;
     let resolved_index_root = realpath(index_root).unwrap_or_else(|| index_root.to_path_buf());
-    if worktree_root == resolved_index_root {
+    if same_path(&worktree_root, &resolved_index_root) {
         return None;
     }
     // Only flag when the index root is itself a real working-tree root.
     // This distinguishes "borrowed another worktree's index" from "index
     // sits in a plain ancestor directory", and avoids warning outside git
     // entirely.
-    if git_worktree_root(&resolved_index_root)? != resolved_index_root {
+    if !same_path(
+        &git_worktree_root(&resolved_index_root)?,
+        &resolved_index_root,
+    ) {
         return None;
     }
     Some(WorktreeIndexMismatch {
@@ -449,5 +547,193 @@ mod tests {
     fn no_counterpart_outside_git() {
         let tmp = tempdir().unwrap();
         assert!(main_checkout_counterpart(tmp.path()).is_none());
+    }
+
+    /// A repository at `<tmp>/main` with one commit.
+    fn committed_repo(tmp: &Path) -> PathBuf {
+        let main = tmp.join("main");
+        fs::create_dir_all(&main).unwrap();
+        run_git(&main, &["init", "-q"]);
+        run_git(
+            &main,
+            &[
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        main
+    }
+
+    fn fake_index(root: &Path, shared: bool) {
+        let dir = crate::config::get_tokensave_dir(root);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("tokensave.db"), b"").unwrap();
+        fs::write(
+            crate::config::get_config_path(root),
+            format!("{{\"share_with_worktrees\": {shared}}}"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn checkout_identity_separates_checkouts_and_shares_the_repository() {
+        let tmp = tempdir().unwrap();
+        let main = committed_repo(tmp.path());
+        fs::create_dir_all(main.join("src")).unwrap();
+        let linked = tmp.path().join("linked");
+        let detached = tmp.path().join("detached");
+        run_git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                linked.to_str().unwrap(),
+                "-b",
+                "wt",
+            ],
+        );
+        run_git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                detached.to_str().unwrap(),
+            ],
+        );
+        let clone = tmp.path().join("clone");
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                main.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+
+        let main_id = CheckoutIdentity::resolve(&main).unwrap();
+        let sub_id = CheckoutIdentity::resolve(&main.join("src")).unwrap();
+        let linked_id = CheckoutIdentity::resolve(&linked).unwrap();
+        let detached_id = CheckoutIdentity::resolve(&detached).unwrap();
+        let clone_id = CheckoutIdentity::resolve(&clone).unwrap();
+
+        assert_eq!(main_id, sub_id, "a subdirectory is the same checkout");
+        assert!(main_id.is_checkout_root(&main));
+        for other in [&linked_id, &detached_id] {
+            assert!(main_id.same_repository(other));
+            assert_ne!(&main_id, other);
+        }
+        assert_ne!(linked_id, detached_id);
+        assert!(detached_id.is_checkout_root(&detached));
+        assert!(!main_id.same_repository(&clone_id), "clones stay separate");
+        assert!(CheckoutIdentity::resolve(tmp.path()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_identity_resolves_symlinked_aliases() {
+        let tmp = tempdir().unwrap();
+        let main = committed_repo(tmp.path());
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&main, &alias).unwrap();
+        assert_eq!(
+            CheckoutIdentity::resolve(&alias).unwrap(),
+            CheckoutIdentity::resolve(&main).unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkout_identity_ignores_case_and_verbatim_prefix_on_windows() {
+        let tmp = tempdir().unwrap();
+        let main = committed_repo(tmp.path());
+        let canonical = fs::canonicalize(&main).unwrap();
+        let upper = PathBuf::from(main.to_string_lossy().to_uppercase());
+        assert!(same_path(&canonical, &main));
+        assert!(same_path(&upper, &main));
+        assert_eq!(
+            CheckoutIdentity::resolve(&upper).unwrap(),
+            CheckoutIdentity::resolve(&main).unwrap()
+        );
+    }
+
+    #[test]
+    fn external_worktree_reads_the_main_index_only_when_shared() {
+        let tmp = tempdir().unwrap();
+        let main = committed_repo(tmp.path());
+        let linked = tmp.path().join("linked");
+        run_git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                linked.to_str().unwrap(),
+                "-b",
+                "wt",
+            ],
+        );
+        fs::create_dir_all(linked.join("src")).unwrap();
+
+        fake_index(&main, false);
+        assert_eq!(shared_index_root(&linked.join("src")), None);
+
+        fake_index(&main, true);
+        assert_eq!(
+            shared_index_root(&linked.join("src")).map(|p| fs::canonicalize(p).unwrap()),
+            Some(fs::canonicalize(&main).unwrap())
+        );
+        // The main checkout itself never borrows.
+        assert_eq!(shared_index_root(&main), None);
+    }
+
+    #[test]
+    fn nested_git_worktree_is_its_own_uninitialized_project_by_default() {
+        use crate::config::{discover_project, ProjectDiscovery};
+        let tmp = tempdir().unwrap();
+        let main = committed_repo(tmp.path());
+        let nested = main.join(".worktrees").join("feature");
+        run_git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                nested.to_str().unwrap(),
+                "-b",
+                "wt",
+            ],
+        );
+        fake_index(&main, false);
+        let start = nested.join("src");
+        fs::create_dir_all(&start).unwrap();
+
+        assert_eq!(
+            discover_project(&start),
+            ProjectDiscovery::Uninitialized {
+                git_root: Some(nested.clone())
+            }
+        );
+        assert_eq!(borrowed_index_mismatch(&start), None);
+
+        // Opting in restores the borrowed index, with its provenance.
+        fake_index(&main, true);
+        assert_eq!(
+            discover_project(&start),
+            ProjectDiscovery::Initialized(main.clone())
+        );
+        let mismatch = borrowed_index_mismatch(&start).unwrap();
+        assert_eq!(mismatch.worktree_root, nested);
+        assert_eq!(mismatch.index_root, main);
     }
 }
