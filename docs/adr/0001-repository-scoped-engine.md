@@ -225,12 +225,14 @@ without advisory-lock differences.
   and the database schema are unchanged. No migration runs.
 - The one behavior change is #35. A linked worktree that has no index of its
   own is no longer served its main checkout's index implicitly.
-  - #35 makes `strict_tree` optional, so that unset means the new strict
-    default.
-  - Users who rely on the shared layout keep it by setting `strict_tree` to
-    `false` explicitly.
-  - A config file written before the change cannot express an explicit
-    choice, so the new default applies to it.
+  - #35 adds a separate setting, `share_with_worktrees` (default `false`), on
+    the checkout whose index would be shared. It leaves `strict_tree`'s type
+    alone, so hosts that read it as a `bool` keep compiling. `strict_tree`
+    still decides whether a shared or drifted index warns or refuses.
+  - Users who rely on the shared layout keep it by setting
+    `share_with_worktrees` to `true`.
+  - A config file written before the change has no such key, so the new
+    default applies to it.
   - The change is documented in the CLI guide when the core version that
     ships it is adopted.
 - CLI and native plugins stay compatible through the public engine API. New
