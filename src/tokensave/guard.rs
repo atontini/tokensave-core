@@ -406,21 +406,29 @@ pub(crate) fn process_is_gone(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
-        // SAFETY: OpenProcess takes scalar values. CloseHandle is called once
-        // for each non-null handle returned by OpenProcess.
+        // SAFETY: OpenProcess takes scalar values. GetExitCodeProcess writes
+        // one u32 through a valid pointer. CloseHandle is called once for
+        // each non-null handle returned by OpenProcess.
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
                 return std::io::Error::last_os_error().raw_os_error()
                     == i32::try_from(ERROR_INVALID_PARAMETER).ok();
             }
+            // An exited process stays openable while any handle to it is
+            // open, for example its parent's. It has an exit code then.
+            // (#38: a killed sync's lock was never reclaimed while its
+            // parent still held the child handle.)
+            let mut code = 0u32;
+            let exited = GetExitCodeProcess(handle, &raw mut code) != 0
+                && code != STILL_ACTIVE.cast_unsigned();
             CloseHandle(handle);
+            exited
         }
-        false
     }
     #[cfg(not(any(unix, windows)))]
     false
