@@ -158,3 +158,10 @@ hold one `TokenSave` per project for the life of the process, and call
 `host::set_version` only if they ship in lockstep with the CLI (otherwise the
 default `DEFAULT_HOST_VERSION` is correct). They should not start a second engine per
 request.
+
+## Decisions
+
+- [ADR 0001: Repository-scoped engine, worktree isolation and multi-agent
+  concurrency](adr/0001-repository-scoped-engine.md): one independent index
+  per checkout, no implicit cross-checkout serving, an embedded engine with
+  no daemon, and the constraints that worktree overlays must meet.
