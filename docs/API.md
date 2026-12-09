@@ -79,6 +79,30 @@ is a stable contract: `extraction::*` internals, `resolution::*`,
 `db::queries`, `redundancy::tokenize`, `cpu::CpuUsage::run`, and the
 `#[doc(hidden)]` `debug_log`.
 
+## Worktree isolation
+
+Each checkout is answered from its own index (#35, ADR 0001). Hosts resolve
+projects through `config::discover_project`. That function no longer lets a
+linked worktree borrow the index of the checkout around it: a worktree with
+no index of its own is reported as `ProjectDiscovery::Uninitialized` at its
+own root, so hosts can initialize it or tell the user to.
+
+- **Explicit opt-in.** A checkout that sets `share_with_worktrees: true` in
+  its config shares its index:
+  - Nested worktrees discover it as before.
+  - External worktrees reach it through `worktree::shared_index_root`. That
+    function replaces `main_checkout_counterpart` followed by
+    `discover_project_root` for the `serve` fallback.
+  - Hosts attach the `worktree_mismatch_notice` to borrowed answers, so their
+    provenance stays visible.
+- **Checkout identity.** `worktree::CheckoutIdentity::resolve(dir)` names
+  `dir`'s repository (canonical Git common directory) and checkout (canonical
+  working-tree root):
+  - The identity never depends on the branch, so a detached `HEAD` has one
+    too.
+  - Comparisons go through `worktree::same_path`, which resolves symlinks and,
+    on Windows, ignores case and the `\\?\` prefix.
+
 ## Native-search fallback
 
 `search_fallback` decides when an agent may use native `grep`/`rg` instead
