@@ -30,6 +30,7 @@ mod constants;
 mod extract;
 mod guard;
 mod indexing;
+mod lifecycle;
 mod memory;
 mod query;
 mod rename;
@@ -46,6 +47,7 @@ pub use guard::{
     try_acquire_sync_lock, AutoSyncLockGuard, BranchOperationLock, SyncLockGuard,
 };
 pub use indexing::{detect_skipped_hidden_dirs, detect_tracked_ambiguous_excludes};
+pub use lifecycle::{init_in_progress, EnsureOptions, EnsureOutcome};
 pub use rename::{validate_identifier, RenameConfidence, RenameOutcome, RenamePlan, RenameSite};
 pub use runtime::{BranchLease, BranchRuntime};
 pub use staleness::{AutoSyncScope, BranchDrift, DEFAULT_MAX_AUTO_SYNC_FILES};

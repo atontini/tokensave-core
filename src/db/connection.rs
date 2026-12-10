@@ -48,15 +48,17 @@ const DB_CONNECT_MAX_ATTEMPTS: u32 = 5;
 /// worth retrying, as opposed to a genuine schema or corruption error (which
 /// would recur on every attempt and must surface to the caller).
 fn is_transient_connect_error(err: &TokenSaveError) -> bool {
-    match err {
-        TokenSaveError::Database { message, .. } => {
-            let m = message.to_ascii_lowercase();
-            m.contains("misuse")
-                || m.contains("database is locked")
-                || m.contains("database is busy")
-        }
-        _ => false,
+    if super::compatibility::is_refusal(err) {
+        return false;
     }
+    let message = match err {
+        TokenSaveError::Database { message, .. } => message.to_ascii_lowercase(),
+        TokenSaveError::Libsql(error) => error.to_string().to_ascii_lowercase(),
+        _ => return false,
+    };
+    message.contains("misuse")
+        || message.contains("database is locked")
+        || message.contains("database is busy")
 }
 
 /// How long a writable connection waits on another connection's lock, in
@@ -69,6 +71,10 @@ fn busy_timeout_ms() -> u64 {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(120_000)
+}
+
+fn busy_timeout() -> std::time::Duration {
+    std::time::Duration::from_millis(busy_timeout_ms().min(i32::MAX as u64))
 }
 
 /// Short exponential backoff (20, 40, 80, 160 ms) between connect attempts,
@@ -149,7 +155,13 @@ impl Database {
     }
 
     async fn try_initialize(db_path: &Path) -> Result<(Self, bool)> {
-        super::compatibility::preflight(db_path, migrations::latest_version()).await?;
+        let busy = busy_timeout();
+        super::compatibility::preflight_with_busy_timeout(
+            db_path,
+            migrations::latest_version(),
+            busy,
+        )
+        .await?;
         // Reinitialization is an open/migrate, never a schema-version reset.
         if db_path.exists() && std::fs::metadata(db_path)?.len() > 0 {
             return Self::try_open(db_path).await;
@@ -167,6 +179,11 @@ impl Database {
             message: format!("failed to connect to database: {e}"),
             operation: "initialize".to_string(),
         })?;
+        conn.busy_timeout(busy)
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to set busy timeout: {e}"),
+                operation: "initialize".to_string(),
+            })?;
 
         super::compatibility::check(&conn, migrations::latest_version()).await?;
         Self::apply_pragmas(&conn, 0).await?;
@@ -203,7 +220,13 @@ impl Database {
     }
 
     async fn try_open(db_path: &Path) -> Result<(Self, bool)> {
-        super::compatibility::preflight(db_path, migrations::latest_version()).await?;
+        let busy = busy_timeout();
+        super::compatibility::preflight_with_busy_timeout(
+            db_path,
+            migrations::latest_version(),
+            busy,
+        )
+        .await?;
         let db =
             Builder::new_local(db_path)
                 .build()
@@ -217,6 +240,11 @@ impl Database {
             message: format!("failed to connect to database: {e}"),
             operation: "open".to_string(),
         })?;
+        conn.busy_timeout(busy)
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to set busy timeout: {e}"),
+                operation: "open".to_string(),
+            })?;
 
         super::compatibility::check(&conn, migrations::latest_version()).await?;
         let file_size = std::fs::metadata(db_path).map_or(0, |m| m.len());
@@ -252,7 +280,14 @@ impl Database {
     }
 
     async fn try_open_read_only(db_path: &Path) -> Result<Self> {
-        super::compatibility::preflight(db_path, migrations::latest_version()).await?;
+        let busy_ms = busy_timeout_ms();
+        let busy = busy_timeout();
+        super::compatibility::preflight_with_busy_timeout(
+            db_path,
+            migrations::latest_version(),
+            busy,
+        )
+        .await?;
         let db = libsql::Builder::new_local(db_path)
             .flags(libsql::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .build()
@@ -265,13 +300,20 @@ impl Database {
             message: format!("failed to connect to database read-only: {error}"),
             operation: "open_read_only".to_string(),
         })?;
-
-        conn.execute_batch("PRAGMA query_only = 1; PRAGMA busy_timeout = 120000;")
-            .await
+        conn.busy_timeout(busy)
             .map_err(|error| TokenSaveError::Database {
-                message: format!("failed to apply read-only pragmas: {error}"),
+                message: format!("failed to set read-only busy timeout: {error}"),
                 operation: "open_read_only".to_string(),
             })?;
+
+        conn.execute_batch(&format!(
+            "PRAGMA query_only = 1; PRAGMA busy_timeout = {busy_ms};"
+        ))
+        .await
+        .map_err(|error| TokenSaveError::Database {
+            message: format!("failed to apply read-only pragmas: {error}"),
+            operation: "open_read_only".to_string(),
+        })?;
 
         let mut rows = conn
             .query("PRAGMA user_version", ())
@@ -754,6 +796,12 @@ mod tests {
             operation: "initialize".to_string(),
         };
         assert!(is_transient_connect_error(&locked));
+
+        let busy_recovery = TokenSaveError::Libsql(libsql::Error::SqliteFailure(
+            261,
+            "database is locked".to_string(),
+        ));
+        assert!(is_transient_connect_error(&busy_recovery));
     }
 
     #[test]
@@ -764,10 +812,75 @@ mod tests {
         };
         assert!(!is_transient_connect_error(&corrupt));
 
+        let refusal = TokenSaveError::Database {
+            message: "database is locked".to_string(),
+            operation: super::super::compatibility::OPERATION.to_string(),
+        };
+        assert!(!is_transient_connect_error(&refusal));
+
+        let libsql_corrupt = TokenSaveError::Libsql(libsql::Error::SqliteFailure(
+            26,
+            "file is not a database".to_string(),
+        ));
+        assert!(!is_transient_connect_error(&libsql_corrupt));
+
         let config = TokenSaveError::Config {
             message: "bad config".to_string(),
         };
         assert!(!is_transient_connect_error(&config));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn open_waits_out_exclusive_lock_and_concurrent_wal_transition() {
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source.db");
+        let snapshot = tmp.path().join("snapshot.db");
+        let (db, _) = Database::initialize(&source).await.unwrap();
+        db.conn()
+            .execute("VACUUM INTO ?1", [snapshot.to_str().unwrap()])
+            .await
+            .unwrap();
+        drop(db);
+
+        // Hold an EXCLUSIVE lock longer than connect_with_retry's 300 ms
+        // total backoff, so open() succeeds only if preflight and
+        // compatibility::check honor busy_timeout before apply_pragmas runs.
+        let holder_db = Builder::new_local(&snapshot).build().await.unwrap();
+        let holder = holder_db.connect().unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE;").await.unwrap();
+
+        let snapshot_for_open = snapshot.clone();
+        let opener = tokio::spawn(async move { Database::open(&snapshot_for_open).await });
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        holder.execute_batch("COMMIT;").await.unwrap();
+        drop(holder);
+        drop(holder_db);
+
+        let (opened, _) = opener.await.unwrap().unwrap();
+        drop(opened);
+
+        // Many openers racing on a fresh VACUUM INTO snapshot (rollback mode
+        // transitioning to WAL) all succeed without SQLITE_BUSY_RECOVERY.
+        let snapshot2 = tmp.path().join("snapshot2.db");
+        let (db, _) = Database::open(&source).await.unwrap();
+        db.conn()
+            .execute("VACUUM INTO ?1", [snapshot2.to_str().unwrap()])
+            .await
+            .unwrap();
+        drop(db);
+
+        let tasks: Vec<_> = (0..16)
+            .map(|_| {
+                let p = snapshot2.clone();
+                tokio::spawn(async move { Database::open(&p).await })
+            })
+            .collect();
+        for task in tasks {
+            let (db, _) = task.await.unwrap().unwrap();
+            assert!(db.quick_check().await.unwrap());
+        }
     }
 
     #[test]

@@ -79,6 +79,40 @@ is a stable contract: `extraction::*` internals, `resolution::*`,
 `db::queries`, `redundancy::tokenize`, `cpu::CpuUsage::run`, and the
 `#[doc(hidden)]` `debug_log`.
 
+## Checkout index lifecycle
+
+`TokenSave::ensure_initialized(root)` opens the index of a checkout (the
+main one or a linked worktree), creating it first when the checkout has none
+(#34, ADR 0001). Hosts call it after deciding that `root` should be
+initialized: the user setting, temp and home guards, and size limits stay
+host policy.
+
+```rust
+use tokensave_core::tokensave::{EnsureOutcome, TokenSave};
+
+let (project, outcome) = TokenSave::ensure_initialized(checkout_root).await?;
+if let EnsureOutcome::Seeded { from } = &outcome {
+    eprintln!("indexed from {}", from.display());
+}
+```
+
+- **Idempotent and safe across processes.** One caller takes the
+  checkout's `init.lock`, which is PID-checked like `sync.lock`, and builds
+  the index. The others wait (`EnsureOptions::lock_wait`) and then open it.
+  `init_in_progress(root)` reports a live build.
+- **Seeding.** The index is copied as a consistent snapshot from an
+  initialized checkout of the same repository (the main checkout first),
+  then synced with this checkout. When no checkout qualifies, or the copy
+  fails, it is built from scratch. `EnsureOptions::seed_from_siblings`
+  turns seeding off.
+- **Crash safety.** The lock is removed only once the index is complete. A
+  build left by a dead process is completed with a sync
+  (`EnsureOutcome::Completed`). A failed build removes its database, so it
+  never looks complete.
+- **Removal and recreation.** A worktree recreated at the same path is
+  initialized again. Other checkouts' indexes are never touched.
+  `state_dir::prune` keeps relocated state that a live process still uses
+  (`StateEntry::is_in_use`), even when its worktree was removed.
 ## Worktree isolation
 
 Each checkout is answered from its own index (#35, ADR 0001). Hosts resolve

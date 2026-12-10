@@ -386,6 +386,32 @@ impl StateEntry {
             .as_ref()
             .is_some_and(|origin| !Path::new(&origin.project_root).exists())
     }
+
+    /// Whether a live process still uses this state (#34): it holds the
+    /// initialization or sync lock in it, for either channel, or a
+    /// registered server serves its project. A worktree that was removed
+    /// while an agent still works on it, or that is about to be recreated at
+    /// the same path, is orphaned but in use.
+    pub fn is_in_use(&self) -> bool {
+        self.holds_live_lock()
+            || self.origin.as_ref().is_some_and(|origin| {
+                let root = project_key(Path::new(&origin.project_root));
+                crate::servers::reap()
+                    .iter()
+                    .any(|server| project_key(Path::new(&server.project_path)) == root)
+            })
+    }
+
+    fn holds_live_lock(&self) -> bool {
+        [self.dir.clone(), self.dir.join("beta")].iter().any(|dir| {
+            ["init.lock", "sync.lock"].iter().any(|name| {
+                std::fs::read_to_string(dir.join(name))
+                    .ok()
+                    .and_then(|pid| pid.trim().parse::<u32>().ok())
+                    .is_some_and(crate::tokensave::is_pid_alive)
+            })
+        })
+    }
 }
 
 /// Every relocated state directory under the configured base and the
@@ -446,13 +472,28 @@ pub fn dir_size(dir: &Path) -> u64 {
 /// Deletes the orphaned entries of [`scan`] (see [`StateEntry::is_orphaned`]),
 /// or only lists them when `dry_run` is set. Returns each orphan with the
 /// error that kept it, if any. Entries without a recorded origin are never
-/// deleted: nothing says which project they belong to.
+/// deleted: nothing says which project they belong to. An orphan that a live
+/// process still uses ([`StateEntry::is_in_use`]) is kept, with a
+/// `ResourceBusy` error.
 pub fn prune(dry_run: bool) -> Vec<(StateEntry, Option<std::io::Error>)> {
-    scan()
+    prune_entries(scan(), dry_run, StateEntry::is_in_use)
+}
+
+fn prune_entries(
+    entries: Vec<StateEntry>,
+    dry_run: bool,
+    in_use: impl Fn(&StateEntry) -> bool,
+) -> Vec<(StateEntry, Option<std::io::Error>)> {
+    entries
         .into_iter()
         .filter(StateEntry::is_orphaned)
         .map(|entry| {
-            let error = if dry_run {
+            let error = if in_use(&entry) {
+                Some(std::io::Error::new(
+                    std::io::ErrorKind::ResourceBusy,
+                    "a running tokensave process still uses it",
+                ))
+            } else if dry_run {
                 None
             } else {
                 std::fs::remove_dir_all(&entry.dir).err()
@@ -518,5 +559,59 @@ mod tests {
         let base = Path::new("/base");
         let dir = relocated_root(base, Path::new("/work/global.db"));
         assert_eq!(dir.parent(), Some(base.join(PROJECTS_DIR).as_path()));
+    }
+
+    /// An orphaned entry whose lock a live process holds is kept; once the
+    /// holder is gone it is pruned.
+    #[test]
+    fn prune_keeps_orphaned_state_that_a_live_process_uses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = |name: &str| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            StateEntry {
+                base: tmp.path().to_path_buf(),
+                dir,
+                origin: Some(Origin {
+                    project_root: tmp.path().join("removed-worktree").to_string_lossy().into(),
+                    created_at: 0,
+                    version: String::new(),
+                }),
+            }
+        };
+        let busy = entry("busy");
+        std::fs::write(busy.dir.join("init.lock"), std::process::id().to_string()).unwrap();
+        let busy_beta = entry("busy-beta");
+        std::fs::create_dir_all(busy_beta.dir.join("beta")).unwrap();
+        std::fs::write(
+            busy_beta.dir.join("beta").join("sync.lock"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        let idle = entry("idle");
+        assert!(busy.holds_live_lock() && busy_beta.holds_live_lock());
+        assert!(!idle.holds_live_lock());
+
+        let pruned = prune_entries(
+            vec![busy.clone(), busy_beta.clone(), idle.clone()],
+            false,
+            StateEntry::holds_live_lock,
+        );
+        let kept: Vec<_> = pruned
+            .iter()
+            .filter(|(_, e)| {
+                e.as_ref()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::ResourceBusy)
+            })
+            .map(|(entry, _)| entry.dir.clone())
+            .collect();
+        assert_eq!(kept, vec![busy.dir.clone(), busy_beta.dir.clone()]);
+        assert!(busy.dir.exists() && busy_beta.dir.exists());
+        assert!(!idle.dir.exists());
+
+        // The holder released the lock: the orphan goes.
+        std::fs::remove_file(busy.dir.join("init.lock")).unwrap();
+        prune_entries(vec![busy.clone()], false, StateEntry::holds_live_lock);
+        assert!(!busy.dir.exists());
     }
 }
