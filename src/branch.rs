@@ -49,6 +49,7 @@ async fn vacuum_into(parent_db: &Path, new_db_path: &Path) -> std::result::Resul
         .await
         .map_err(|e| e.to_string())?;
     let conn = db.connect().map_err(|e| e.to_string())?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     // A lossy conversion would make VACUUM INTO "succeed" at a mangled
     // replacement-character path; bail to the file-copy fallback instead,
     // which handles non-UTF-8 paths losslessly.
