@@ -1,2 +1,5 @@
 .tokensave/
 /target/
+/reasoning
+/reasoning/**
+
