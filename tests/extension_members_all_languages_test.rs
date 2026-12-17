@@ -127,6 +127,7 @@ async fn p02_scala_extension_clause_and_implicit_class_methods_count() {
 // Dart
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "lang-dart")]
 #[tokio::test]
 async fn p03_dart_extension_on_type_adds_its_members() {
     let (_d, ts) = index(&[
@@ -146,6 +147,7 @@ async fn p03_dart_extension_on_type_adds_its_members() {
 // Objective-C
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "lang-objc")]
 #[tokio::test]
 async fn p04_objc_category_and_implementations_merge_into_the_class() {
     let (_d, ts) = index(&[
@@ -170,6 +172,7 @@ async fn p04_objc_category_and_implementations_merge_into_the_class() {
 #[tokio::test]
 async fn n04_reopens_edges_never_loop_on_one_node() {
     let (_d, ts) = index(&[
+        #[cfg(feature = "lang-objc")]
         (
             "Foo.h",
             "@interface Foo : NSObject\n@end\n@interface Foo (Extra)\n@end\n",
@@ -189,6 +192,7 @@ async fn n04_reopens_edges_never_loop_on_one_node() {
 // VB.NET
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "lang-vbnet")]
 #[tokio::test]
 async fn p05_vbnet_extension_methods_and_partial_parts_count_once() {
     let (_d, ts) = index(&[
@@ -229,6 +233,7 @@ async fn p06_csharp_extension_on_partial_type_counts_once() {
 // PHP traits, Ruby mixins / refinements / reopenings
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "lang-php")]
 #[tokio::test]
 async fn p07_php_trait_members_count_in_the_using_class() {
     let (_d, ts) = index(&[
@@ -247,6 +252,7 @@ async fn p07_php_trait_members_count_in_the_using_class() {
     assert_eq!(god_rows(&ts, "Foo").await, vec![(2, 1, 3)]);
 }
 
+#[cfg(feature = "lang-ruby")]
 #[tokio::test]
 async fn p08_ruby_reopening_mixin_and_refinement_count_once() {
     let (_d, ts) = index(&[
@@ -281,6 +287,7 @@ async fn p09_go_receiver_methods_count_towards_the_struct() {
     assert_eq!(god_rows(&ts, "Foo").await, vec![(2, 1, 3)]);
 }
 
+#[cfg(feature = "lang-pascal")]
 #[tokio::test]
 async fn p10_pascal_class_helper_and_implementations_count_once() {
     let (_d, ts) = index(&[(
@@ -294,6 +301,7 @@ async fn p10_pascal_class_helper_and_implementations_count_once() {
     assert_eq!(god_rows(&ts, "TFoo").await, vec![(2, 1, 3)]);
 }
 
+#[cfg(feature = "lang-abap")]
 #[tokio::test]
 async fn p11_abap_implementation_adds_its_methods_to_the_definition() {
     let (_d, ts) = index(&[(
@@ -306,6 +314,7 @@ async fn p11_abap_implementation_adds_its_methods_to_the_definition() {
     assert_eq!(god_rows(&ts, "lcl_foo").await, vec![(1, 1, 2)]);
 }
 
+#[cfg(feature = "lang-fortran")]
 #[tokio::test]
 async fn p12_fortran_type_bound_procedures_count_towards_the_type() {
     let (_d, ts) = index(&[(
@@ -324,6 +333,7 @@ async fn p12_fortran_type_bound_procedures_count_towards_the_type() {
 // Perl
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "lang-perl")]
 #[tokio::test]
 async fn p13_perl_qualified_subs_and_reopened_packages_link_to_the_package() {
     let (_d, ts) = index(&[
@@ -374,18 +384,10 @@ async fn p14_cpp_out_of_line_definitions_link_without_double_counting() {
             "Foo.cpp",
             "#include \"Foo.h\"\nnamespace util { void helper(); }\nvoid Foo::own() { a = 1; }\nvoid util::helper() {}\n",
         ),
-        (
-            "kernel.cu",
-            "class Bar {\npublic:\n    int b;\n    __device__ void run();\n};\n__device__ void Bar::run() { b = 1; }\n",
-        ),
     ])
     .await;
     let r = reopens(&ts).await;
     assert!(has(&r, "function:own", "class:Foo"), "{r:?}");
-    assert!(
-        has(&r, "function:run", "class:Bar"),
-        "CUDA qualifier: {r:?}"
-    );
     assert!(
         !r.iter().any(|(s, _)| s == "function:helper"),
         "a namespace is no type: {r:?}"
@@ -393,10 +395,28 @@ async fn p14_cpp_out_of_line_definitions_link_without_double_counting() {
     assert_eq!(god_rows(&ts, "Foo").await, vec![(1, 1, 2)]);
 }
 
+#[cfg(feature = "lang-cuda")]
+#[tokio::test]
+async fn cuda_qualified_out_of_line_definition_links_to_its_class() {
+    let (_d, ts) = index(&[
+        (
+            "kernel.cu",
+            "class Bar {\npublic:\n    int b;\n    __device__ void run();\n};\n__device__ void Bar::run() { b = 1; }\n",
+        ),
+    ])
+    .await;
+    let r = reopens(&ts).await;
+    assert!(
+        has(&r, "function:run", "class:Bar"),
+        "CUDA qualifier: {r:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Lean
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "lang-lean")]
 #[tokio::test]
 async fn p15_lean_dot_definitions_link_to_the_structure() {
     let (_d, ts) = index(&[(
@@ -449,6 +469,7 @@ async fn p17_javascript_prototype_assignment_is_a_method_of_the_class() {
 // SystemVerilog, Clojure, Elixir
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "lang-systemverilog")]
 #[tokio::test]
 async fn p18_systemverilog_out_of_class_bodies_belong_to_the_class() {
     let (_d, ts) = index(&[(
@@ -469,6 +490,7 @@ async fn p18_systemverilog_out_of_class_bodies_belong_to_the_class() {
     assert_eq!(god_rows(&ts, "Foo").await, vec![(2, 0, 2)]);
 }
 
+#[cfg(feature = "lang-clojure")]
 #[tokio::test]
 async fn p19_clojure_extend_type_and_extend_protocol_methods_link_to_the_type() {
     let (_d, ts) = index(&[(
@@ -485,6 +507,7 @@ async fn p19_clojure_extend_type_and_extend_protocol_methods_link_to_the_type() 
     );
 }
 
+#[cfg(feature = "lang-elixir")]
 #[tokio::test]
 async fn p20_elixir_defimpl_functions_link_to_the_implementing_module() {
     let (_d, ts) = index(&[(
@@ -540,13 +563,18 @@ async fn n21_function_children_of_a_type_keep_their_classification() {
 // fresh index of the same files.
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "lang-objc")]
 const OBJC_MAIN_H: &str = "@interface Foo : NSObject\n- (void)own;\n@end\n";
+#[cfg(feature = "lang-objc")]
 const OBJC_CATEGORY_H: &str = "@interface Foo (Extra)\n- (void)extra;\n@end\n";
+#[cfg(feature = "lang-objc")]
 const OBJC_IMPL_M: &str =
     "#import \"Foo.h\"\n@implementation Foo\n- (void)own {}\n@end\n@implementation Foo (Extra)\n- (void)extra {}\n@end\n";
+#[cfg(feature = "lang-objc")]
 const CPP_H: &str = "class Widget {\npublic:\n    void draw();\n};\n";
 
 /// `reopens` edges as `(source kind:name@file, target kind:name@file)`.
+#[cfg(feature = "lang-objc")]
 async fn reopens_with_files(ts: &TokenSave) -> Vec<(String, String)> {
     let nodes: Vec<Node> = ts.get_all_nodes().await.expect("nodes");
     let label = |id: &str| {
@@ -571,6 +599,7 @@ async fn reopens_with_files(ts: &TokenSave) -> Vec<(String, String)> {
 /// Applies `changes` (`None` deletes the file) to an indexed project, syncs
 /// incrementally, and checks the `reopens` edges against a fresh index of
 /// the final files.
+#[cfg(feature = "lang-objc")]
 async fn assert_incremental_matches_fresh(
     initial: &[(&str, &str)],
     changes: &[(&str, Option<&str>)],
@@ -609,6 +638,7 @@ async fn assert_incremental_matches_fresh(
     incremental
 }
 
+#[cfg(feature = "lang-objc")]
 #[tokio::test]
 async fn n22_removing_the_main_interface_from_a_header_relinks_the_parts() {
     // `Foo.h` stops declaring `@interface Foo`: the parts must link to the
@@ -628,6 +658,7 @@ async fn n22_removing_the_main_interface_from_a_header_relinks_the_parts() {
     );
 }
 
+#[cfg(feature = "lang-objc")]
 #[tokio::test]
 async fn n23_deleting_an_objc_header_relinks_the_parts() {
     assert_incremental_matches_fresh(
@@ -641,6 +672,7 @@ async fn n23_deleting_an_objc_header_relinks_the_parts() {
     .await;
 }
 
+#[cfg(feature = "lang-objc")]
 #[tokio::test]
 async fn n24_adding_a_category_header_links_it() {
     let edges = assert_incremental_matches_fresh(
@@ -654,6 +686,7 @@ async fn n24_adding_a_category_header_links_it() {
     );
 }
 
+#[cfg(feature = "lang-objc")]
 #[tokio::test]
 async fn n25_editing_a_cpp_header_keeps_the_reopening_table_correct() {
     assert_incremental_matches_fresh(
