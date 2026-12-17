@@ -8,6 +8,9 @@ use tree_sitter::{Node as TsNode, Parser, Range, Tree};
 
 use crate::extraction::complexity::{count_complexity, TYPESCRIPT_COMPLEXITY};
 use crate::extraction::ts_state::{find_child_by_kind, strip_type_arguments};
+use crate::resolution::js_specifier::{
+    is_relative_specifier, AMBIENT_MODULE_PREFIX, MODULE_AUGMENTATION_PREFIX,
+};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
@@ -188,7 +191,7 @@ impl TypeScriptExtractor {
             // the shared interface lives, so those are the methods most likely
             // to be called (#413).
             "class_declaration" | "abstract_class_declaration" => Self::visit_class(state, node),
-            "interface_declaration" => Self::visit_interface(state, node),
+            "interface_declaration" => Self::visit_interface(state, node, None),
             "enum_declaration" => Self::visit_enum(state, node),
             "type_alias_declaration" => Self::visit_type_alias(state, node),
             "import_statement" => Self::visit_import(state, node),
@@ -221,55 +224,79 @@ impl TypeScriptExtractor {
         }
     }
 
-    /// `declare module './foo' { interface Foo { … } }` and
-    /// `declare global { interface Foo { … } }` augment an existing `Foo`
-    /// (module augmentation / declaration merging): each interface declared
-    /// there is extracted and linked to the type it merges into with a
-    /// `reopens` reference. The resolver never binds it to itself.
+    /// Extract interfaces in ambient modules and global augmentation blocks.
+    /// A named module in a script introduces declarations; one in an external
+    /// module augments the named module. Relative specifiers name indexed files.
     fn visit_ambient_augmentation(state: &mut ExtractionState, node: TsNode<'_>) {
         let mut cursor = node.walk();
-        let blocks: Vec<TsNode<'_>> = node
-            .named_children(&mut cursor)
-            .filter_map(|child| match child.kind() {
-                "module" => child.child_by_field_name("body"),
-                "statement_block" => Some(child),
-                _ => None,
-            })
-            .collect();
-        for block in blocks {
-            let mut c = block.walk();
-            let statements: Vec<TsNode<'_>> = block.named_children(&mut c).collect();
-            for statement in statements {
-                let interface = if statement.kind() == "interface_declaration" {
-                    Some(statement)
-                } else if statement.kind() == "export_statement" {
-                    find_child_by_kind(statement, "interface_declaration")
+        let Some(block) = node.named_children(&mut cursor).next() else {
+            return;
+        };
+        let (body, scope, reopens) = match block.kind() {
+            "module" => {
+                let (Some(name), Some(body)) = (
+                    block.child_by_field_name("name"),
+                    block.child_by_field_name("body"),
+                ) else {
+                    return;
+                };
+                if name.kind() != "string" {
+                    return;
+                }
+                let text = state.node_text(name);
+                let specifier = text.trim_matches(['\'', '"']);
+                let is_augmentation =
+                    is_relative_specifier(specifier) || Self::is_external_module(node);
+                let prefix = if is_augmentation {
+                    MODULE_AUGMENTATION_PREFIX
                 } else {
-                    None
+                    AMBIENT_MODULE_PREFIX
                 };
-                let Some(interface) = interface else {
-                    continue;
-                };
-                let index = state.nodes.len();
-                Self::visit_interface(state, interface);
-                let Some(merged) = state
-                    .nodes
-                    .get(index)
-                    .filter(|n| n.kind == NodeKind::Interface)
-                else {
-                    continue;
-                };
-                let r = UnresolvedRef {
-                    from_node_id: merged.id.clone(),
-                    reference_name: merged.name.clone(),
-                    reference_kind: EdgeKind::Reopens,
-                    line: merged.start_line,
-                    column: merged.start_column,
-                    file_path: state.file_path.clone(),
-                };
-                state.unresolved_refs.push(r);
+                (body, Some(format!("{prefix}{specifier}")), is_augmentation)
             }
+            "statement_block" => (block, None, true),
+            _ => return,
+        };
+        let mut cursor = body.walk();
+        for statement in body.named_children(&mut cursor) {
+            let interface = match statement.kind() {
+                "interface_declaration" => Some(statement),
+                "export_statement" => find_child_by_kind(statement, "interface_declaration"),
+                _ => None,
+            };
+            let Some(interface) = interface else {
+                continue;
+            };
+            let index = state.nodes.len();
+            Self::visit_interface(state, interface, scope.as_deref());
+            if !reopens {
+                continue;
+            }
+            let merged = &state.nodes[index];
+            let reference_name = scope.as_ref().map_or_else(
+                || merged.name.clone(),
+                |scope| format!("{scope}::{}", merged.name),
+            );
+            state.unresolved_refs.push(UnresolvedRef {
+                from_node_id: merged.id.clone(),
+                reference_name,
+                reference_kind: EdgeKind::Reopens,
+                line: merged.start_line,
+                column: merged.start_column,
+                file_path: state.file_path.clone(),
+            });
         }
+    }
+
+    fn is_external_module(mut declaration: TsNode<'_>) -> bool {
+        while let Some(parent) = declaration.parent() {
+            declaration = parent;
+        }
+        let mut cursor = declaration.walk();
+        let external = declaration
+            .named_children(&mut cursor)
+            .any(|child| matches!(child.kind(), "import_statement" | "export_statement"));
+        external
     }
 
     /// `Foo.prototype.m = function () {}` (or an arrow function) at statement
@@ -393,7 +420,7 @@ impl TypeScriptExtractor {
                     "class_declaration" | "abstract_class_declaration" => {
                         Self::visit_class(state, child);
                     }
-                    "interface_declaration" => Self::visit_interface(state, child),
+                    "interface_declaration" => Self::visit_interface(state, child, None),
                     "enum_declaration" => Self::visit_enum(state, child),
                     "type_alias_declaration" => Self::visit_type_alias(state, child),
                     "lexical_declaration" => Self::visit_lexical_declaration(state, child),
@@ -1089,7 +1116,7 @@ impl TypeScriptExtractor {
     }
 
     /// Extract an interface declaration node.
-    fn visit_interface(state: &mut ExtractionState, node: TsNode<'_>) {
+    fn visit_interface(state: &mut ExtractionState, node: TsNode<'_>, scope: Option<&str>) {
         let name = find_child_by_kind(node, "type_identifier")
             .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
         let visibility = if state.in_export {
@@ -1103,7 +1130,8 @@ impl TypeScriptExtractor {
         let end_line = node.end_position().row as u32;
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
-        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let scoped_name = scope.map_or_else(|| name.clone(), |scope| format!("{scope}::{name}"));
+        let qualified_name = format!("{}::{}", state.qualified_prefix(), scoped_name);
         let id = generate_node_id(&state.file_path, &NodeKind::Interface, &name, start_line);
 
         let graph_node = Node {
@@ -1158,7 +1186,7 @@ impl TypeScriptExtractor {
 
         // Extract methods from interface body.
         if let Some(body) = find_child_by_kind(node, "interface_body") {
-            state.node_stack.push((name, id.clone()));
+            state.node_stack.push((scoped_name, id.clone()));
             Self::visit_interface_body(state, body);
             state.node_stack.pop();
         }

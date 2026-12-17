@@ -7,7 +7,9 @@ use std::time::Instant;
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
 use crate::extraction::complexity::{count_complexity, CSHARP_COMPLEXITY};
-use crate::extraction::ts_state::{extended_type_name, strip_type_arguments, ExtractionState};
+use crate::extraction::ts_state::{
+    named_extension_receiver, strip_type_arguments, ExtractionState,
+};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
@@ -1916,10 +1918,13 @@ impl CSharpExtractor {
         let Some(type_node) = first.child_by_field_name("type") else {
             return;
         };
-        let receiver = extended_type_name(&state.node_text(type_node));
-        if receiver.is_empty() {
+        let Some(receiver) = named_extension_receiver(&state.node_text(type_node)) else {
             return;
-        }
+        };
+        let receiver: String = receiver
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '@')
+            .collect();
         if let Some(type_params) = node.child_by_field_name("type_parameters") {
             let mut tp = type_params.walk();
             let is_type_param = type_params

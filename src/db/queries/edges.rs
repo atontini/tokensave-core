@@ -1803,8 +1803,14 @@ impl Database {
 
         let path_filter = match path_prefix {
             Some(prefix) => {
-                let mut f = String::from("AND ");
-                push_path_prefix_filter(&mut f, "n.", prefix);
+                let mut f = String::from(
+                    "WHERE dp.owner IN (SELECT match_part.owner FROM decl_parts match_part
+                      JOIN nodes p ON p.id = match_part.part
+                      JOIN nodes owner ON owner.id = match_part.owner
+                      WHERE p.kind = owner.kind AND ",
+                );
+                push_path_prefix_filter(&mut f, "p.", prefix);
+                f.push(')');
                 f
             }
             None => String::new(),
@@ -1841,10 +1847,10 @@ impl Database {
         // only through the type it reopens, and an extension that resolved
         // to one of its other parts still reaches it.
         let sql = format!(
-            "WITH cand AS MATERIALIZED (
+            "WITH RECURSIVE cand AS MATERIALIZED (
                  SELECT n.id FROM nodes n
-                 WHERE n.kind IN ({kind_placeholders})
-                   {path_filter}
+                 WHERE (n.kind IN ({kind_placeholders})
+                    OR (n.kind = 'kotlin_object' AND 'object' IN ({kind_placeholders})))
                    AND NOT EXISTS (SELECT 1 FROM edges r WHERE r.source = n.id AND r.kind = 'reopens')
              ),
              base_parts AS MATERIALIZED (
@@ -1865,16 +1871,34 @@ impl Database {
                  JOIN nodes p ON p.id = e.source
                  WHERE bp.lvl > 0 AND p.kind NOT IN ({GOD_MEMBER_KINDS})
              ),
-             parts AS MATERIALIZED (
-                 SELECT owner, part, lvl FROM decl_parts
-                 UNION ALL
-                 SELECT decl_parts.owner, e.target, 1
-                 FROM decl_parts
-                 JOIN edges e ON e.source = decl_parts.part
+             selected_parts AS MATERIALIZED (
+                 SELECT dp.owner, dp.part, dp.lvl
+                 FROM decl_parts dp
+                 {path_filter}
+             ),
+             php_traits(owner, part) AS (
+                 SELECT dp.owner, e.target
+                 FROM selected_parts dp
+                 JOIN edges e ON e.source = dp.part AND e.kind = 'implements'
                  JOIN nodes t ON t.id = e.target
-                 WHERE e.kind = 'implements'
-                   AND ((t.kind = 'trait' AND LOWER(t.file_path) LIKE '%.php')
-                        OR (t.kind = 'module' AND (t.file_path LIKE '%.rb' OR t.file_path LIKE '%.rake')))
+                 WHERE t.kind = 'trait' AND LOWER(t.file_path) LIKE '%.php'
+                 UNION
+                 SELECT pt.owner, e.target
+                 FROM php_traits pt
+                 JOIN edges e ON e.source = pt.part AND e.kind = 'implements'
+                 JOIN nodes t ON t.id = e.target
+                 WHERE t.kind = 'trait' AND LOWER(t.file_path) LIKE '%.php'
+             ),
+             parts AS MATERIALIZED (
+                 SELECT owner, part, lvl FROM selected_parts
+                 UNION ALL
+                 SELECT owner, part, 1 FROM php_traits
+                 UNION ALL
+                 SELECT dp.owner, e.target, 1
+                 FROM selected_parts dp
+                 JOIN edges e ON e.source = dp.part AND e.kind = 'implements'
+                 JOIN nodes t ON t.id = e.target
+                 WHERE t.kind = 'module' AND (t.file_path LIKE '%.rb' OR t.file_path LIKE '%.rake')
              ),
              members AS MATERIALIZED (
                  SELECT parts.owner AS owner, parts.lvl AS lvl, c.kind AS kind, c.name AS name
@@ -1887,7 +1911,7 @@ impl Database {
                  JOIN nodes s ON s.id = e.source AND s.kind IN ({GOD_METHOD_KINDS})
                  UNION ALL
                  SELECT dp.owner, 2, s.kind, s.name
-                 FROM decl_parts dp
+                 FROM selected_parts dp
                  JOIN edges e ON e.target = dp.part AND e.kind = 'reopens'
                  JOIN nodes s ON s.id = e.source AND s.kind IN ({GOD_MEMBER_KINDS})
              )

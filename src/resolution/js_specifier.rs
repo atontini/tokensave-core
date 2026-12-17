@@ -21,6 +21,17 @@
 //! file as imported, and the incremental touched set re-attempts the reference
 //! when any of the candidates gains or loses its `File` node.
 
+pub(crate) const AMBIENT_MODULE_PREFIX: &str = "declare module ";
+pub(crate) const MODULE_AUGMENTATION_PREFIX: &str = "augment module ";
+
+/// An augmentation stores the specifier with its interface name. The final
+/// segment is still the simple name used by invalidation and touched sets.
+pub(crate) fn augmentation_target(reference: &str) -> Option<(&str, &str)> {
+    reference
+        .strip_prefix(MODULE_AUGMENTATION_PREFIX)?
+        .rsplit_once("::")
+}
+
 /// Source extensions tried, in order, for an extensionless specifier.
 const EXTENSIONLESS_SUFFIXES: &[&str] = &[
     ".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",

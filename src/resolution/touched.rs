@@ -188,7 +188,11 @@ impl TouchedSet {
                     let (seg, _) = super::resolver::split_swift_call_selector(seg);
                     self.names.contains(seg.trim_end_matches("()"))
                 }))
-            || super::relative_module_candidates(file_path, reference_name)
+            || super::relative_module_candidates(
+                file_path,
+                super::js_specifier::augmentation_target(reference_name)
+                    .map_or(reference_name, |(module, _)| module),
+            )
                 .iter()
                 .any(|candidate| self.names.contains(candidate))
     }

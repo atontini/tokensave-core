@@ -1038,6 +1038,17 @@ impl<'a> ReferenceResolver<'a> {
             }
         }
 
+        if uref.reference_kind == EdgeKind::Reopens {
+            if is_csharp(&uref.file_path) {
+                return self.resolve_csharp_extension(uref);
+            }
+            if let Some((module, name)) =
+                super::js_specifier::augmentation_target(&uref.reference_name)
+            {
+                return self.resolve_module_augmentation(uref, module, name);
+            }
+        }
+
         // A relative JS/TS import specifier names a file. Bind it to that
         // file's `File` node, applying TypeScript's `.js` -> `.ts` mapping, or
         // to nothing: its trailing dotted segment (`js` in `./hash.js`) is not
@@ -1243,6 +1254,69 @@ impl<'a> ReferenceResolver<'a> {
 
         // Strategy 2: exact name match
         self.try_exact_name_match(uref)
+    }
+
+    fn resolve_csharp_extension(&self, uref: &UnresolvedRef) -> Option<ResolvedRef> {
+        let reference = &uref.reference_name;
+        let name = simple_ref_name(reference);
+        let explicit_scope = reference != name;
+        let absolute = reference.strip_prefix("global::").unwrap_or(reference);
+        let candidates: Vec<&Node> = self
+            .name_cache
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|node| is_csharp(&node.file_path) && self.is_candidate(uref, node))
+            .filter(|node| {
+                !explicit_scope
+                    || qualified_name_without_file_prefix(node).replace("::", ".") == absolute
+            })
+            .collect();
+        let mut resolved =
+            resolve_from_filtered(uref, &candidates, &self.import_index, &self.node_id_cache)?;
+        if explicit_scope {
+            resolved.resolved_by = ResolvedBy::QualifiedMatch.as_str().to_string();
+        }
+        Some(resolved)
+    }
+
+    fn resolve_module_augmentation(
+        &self,
+        uref: &UnresolvedRef,
+        module: &str,
+        name: &str,
+    ) -> Option<ResolvedRef> {
+        use super::js_specifier::{is_relative_specifier, AMBIENT_MODULE_PREFIX};
+        let base_module = if is_relative_specifier(module) {
+            Some(first_indexed_candidate(
+                &self.file_nodes,
+                &uref.file_path,
+                module,
+            )?)
+        } else {
+            None
+        };
+        let ambient_name = format!("{AMBIENT_MODULE_PREFIX}{module}::{name}");
+        let mut candidates = self.name_cache.get(name)?.iter().copied().filter(|node| {
+            self.is_candidate(uref, node)
+                && if let Some(file) = base_module {
+                    node.file_path == file.file_path
+                        && node.visibility == crate::types::Visibility::Pub
+                        && qualified_name_without_file_prefix(node) == name
+                } else {
+                    qualified_name_without_file_prefix(node) == ambient_name
+                }
+        });
+        let target = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        Some(ResolvedRef {
+            original: uref.clone(),
+            target_node_id: target.id.clone(),
+            confidence: 0.95,
+            resolved_by: ResolvedBy::QualifiedMatch.as_str().to_string(),
+        })
     }
 
     /// Resolves a bare call in an ERB or Slim template.
@@ -2646,7 +2720,10 @@ impl<'a> ReferenceResolver<'a> {
     /// associated type named by a bare type.
     fn is_candidate(&self, uref: &UnresolvedRef, node: &Node) -> bool {
         kind_compatible(uref, &node.kind)
-            && (uref.reference_kind != EdgeKind::Reopens || node.id != uref.from_node_id)
+            && (uref.reference_kind != EdgeKind::Reopens
+                || (node.id != uref.from_node_id
+                    && !qualified_name_without_file_prefix(node)
+                        .starts_with(super::js_specifier::MODULE_AUGMENTATION_PREFIX)))
             && !self.is_own_type_via_other_value(uref, node)
             && !self.is_associated_type_of_bare_type_ref(uref, node)
             && !is_foreign_private_swift(uref, node)
@@ -3674,6 +3751,11 @@ fn kind_compatible(uref: &UnresolvedRef, target_kind: &NodeKind) -> bool {
             target_kind,
             NodeKind::Struct | NodeKind::Enum | NodeKind::Union
         ),
+        // A defimpl's target is the module. Elixir also extracts a same-named
+        // class node for its defstruct, which represents the module's data.
+        EdgeKind::Reopens if is_elixir_path(&uref.file_path) => {
+            matches!(target_kind, NodeKind::Module)
+        }
         // Every other language links an extension member or container
         // (a Swift or Dart `extension`, a C# / VB.NET / Kotlin / Scala
         // extension method, an Objective-C or ABAP implementation part, a
@@ -3696,11 +3778,12 @@ fn kind_compatible(uref: &UnresolvedRef, target_kind: &NodeKind) -> bool {
                     | NodeKind::CaseClass
                     | NodeKind::PascalRecord
                     | NodeKind::Mixin
-            ) || (matches!(target_kind, NodeKind::Trait)
-                && lang_from_path(&uref.file_path) == "scala")
+            ) || (matches!(target_kind, NodeKind::KotlinObject)
+                && lang_from_path(&uref.file_path) == "kotlin")
+                || (matches!(target_kind, NodeKind::Trait)
+                    && lang_from_path(&uref.file_path) == "scala")
                 || (matches!(target_kind, NodeKind::Module)
-                    && (matches!(lang_from_path(&uref.file_path), "ruby" | "perl")
-                        || is_elixir_path(&uref.file_path)))
+                    && matches!(lang_from_path(&uref.file_path), "ruby" | "perl"))
         }
         EdgeKind::Implements | EdgeKind::Extends | EdgeKind::DerivesMacro => {
             matches!(
@@ -3925,6 +4008,115 @@ fn resolve_from_filtered<'a>(
     )
 }
 
+/// Break a reopening tie only for declarations of the same type or Ruby
+/// constant, using the same ordering as the corresponding reopening rebuild.
+fn single_or_reopened_part<'n>(uref: &UnresolvedRef, winners: &'n [Node]) -> Option<&'n Node> {
+    let [first, rest @ ..] = winners else {
+        return None;
+    };
+    if rest.is_empty() {
+        return Some(first);
+    }
+    if uref.reference_kind != EdgeKind::Reopens {
+        return None;
+    }
+
+    if lang_from_path(&first.file_path) == "ruby" {
+        let constant = qualified_name_without_file_prefix(first).trim_start_matches("::");
+        return winners
+            .iter()
+            .all(|node| {
+                lang_from_path(&node.file_path) == "ruby"
+                    && node.kind == first.kind
+                    && qualified_name_without_file_prefix(node).trim_start_matches("::") == constant
+            })
+            .then(|| first_reopening(winners, |_| false))
+            .flatten();
+    }
+    let extension = |node: &Node| {
+        node.file_path
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    let language = extension(first);
+    let vb = language == "vb";
+    if !vb && language != "cs" {
+        return None;
+    }
+    let type_name = qualified_name_without_file_prefix(first);
+    let partial = |node: &Node| {
+        node.signature.as_deref().is_some_and(|signature| {
+            signature.split_whitespace().any(|word| {
+                if vb {
+                    word.eq_ignore_ascii_case("partial")
+                } else {
+                    word == "partial"
+                }
+            })
+        })
+    };
+    if !winners.iter().all(|node| {
+        let name = qualified_name_without_file_prefix(node);
+        extension(node) == language
+            && node.kind == first.kind
+            && if vb {
+                name.eq_ignore_ascii_case(type_name)
+            } else {
+                name == type_name
+            }
+    }) || !(if vb {
+        winners.iter().any(partial)
+    } else {
+        winners.iter().all(partial)
+    }) {
+        return None;
+    }
+    first_reopening(winners, |node| vb && partial(node))
+}
+
+fn first_reopening(winners: &[Node], ranked_after: impl Fn(&Node) -> bool) -> Option<&Node> {
+    winners.iter().min_by_key(|node| {
+        (
+            ranked_after(node),
+            &node.file_path,
+            node.start_line,
+            node.start_column,
+            &node.id,
+        )
+    })
+}
+
+/// Languages where a bare name alone is not evidence of a binding.
+///
+/// The reachability gate was built for the dotted-receiver fallback in
+/// dynamically typed languages, and its evidence model — same file, same
+/// directory, an imported name, an imported module — describes how those
+/// languages are written. A blanket rule is measurably wrong: Rust and Go
+/// resolve a bare name through a module system the gate cannot see, so
+/// gating them declines calls the code plainly makes — **11.4% of every Rust
+/// call edge** on a 1,824-file tree, against no reduction in impossible
+/// edges, because Rust never had this problem (#522).
+///
+/// **Ruby is deliberately absent.** It looks like it belongs, and it does not:
+/// it has its own resolution paths here (`try_ruby_receiver_match`, the
+/// constant-binding table), and gating its bare names drops a legitimate
+/// `Implements` edge for a module included from another file — caught by
+/// `test_ruby_incremental_sync_graph_matches_full_reindex`. Anything added to
+/// this list needs the same before/after measurement Python got, not an
+/// argument from resemblance.
+/// Whether `path` is an Elixir source or script (`.ex`, `.exs`).
+fn is_elixir_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ex") || ext.eq_ignore_ascii_case("exs"))
+}
+
+fn bare_name_needs_evidence(lang: &str) -> bool {
+    matches!(lang, "python" | "javascript" | "typescript")
+}
+
 /// Whether a lone candidate is plausibly visible from the call site.
 ///
 /// This governs the dotted-receiver fallback only — `recv.method()` in a
@@ -3948,55 +4140,6 @@ fn resolve_from_filtered<'a>(
 /// lives in. Anything else declines, and a declined reference is simply
 /// unresolved — a missing edge degrades an answer, a fabricated one corrupts
 /// it.
-/// Languages where a bare name alone is not evidence of a binding.
-///
-/// The reachability gate was built for the dotted-receiver fallback in
-/// dynamically typed languages, and its evidence model — same file, same
-/// directory, an imported name, an imported module — describes how those
-/// languages are written. A blanket rule is measurably wrong: Rust and Go
-/// resolve a bare name through a module system the gate cannot see, so
-/// gating them declines calls the code plainly makes — **11.4% of every Rust
-/// call edge** on a 1,824-file tree, against no reduction in impossible
-/// edges, because Rust never had this problem (#522).
-///
-/// **Ruby is deliberately absent.** It looks like it belongs, and it does not:
-/// it has its own resolution paths here (`try_ruby_receiver_match`, the
-/// constant-binding table), and gating its bare names drops a legitimate
-/// `Implements` edge for a module included from another file — caught by
-/// `test_ruby_incremental_sync_graph_matches_full_reindex`. Anything added to
-/// this list needs the same before/after measurement Python got, not an
-/// argument from resemblance.
-/// The winner of a scored match: the lone best candidate, or, for a
-/// `reopens` reference, the first (by path and line) of several equally good
-/// parts of one type. The parts of a C# / VB.NET partial type, or the main
-/// interface and a category of an Objective-C class, are the same type, so a
-/// tie between them is no ambiguity; the god-class query reaches the type's
-/// canonical part from any of them.
-fn single_or_reopened_part<'n>(uref: &UnresolvedRef, winners: &'n [Node]) -> Option<&'n Node> {
-    match winners {
-        [best] => Some(best),
-        [first, rest @ ..]
-            if uref.reference_kind == EdgeKind::Reopens
-                && rest.iter().all(|n| n.name == first.name) =>
-        {
-            winners
-                .iter()
-                .min_by(|a, b| (&a.file_path, a.start_line).cmp(&(&b.file_path, b.start_line)))
-        }
-        _ => None,
-    }
-}
-
-/// Whether `path` is an Elixir source or script (`.ex`, `.exs`).
-fn is_elixir_path(path: &str) -> bool {
-    std::path::Path::new(path)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ex") || ext.eq_ignore_ascii_case("exs"))
-}
-
-fn bare_name_needs_evidence(lang: &str) -> bool {
-    matches!(lang, "python" | "javascript" | "typescript")
-}
 
 fn is_plausibly_reachable(
     uref: &UnresolvedRef,

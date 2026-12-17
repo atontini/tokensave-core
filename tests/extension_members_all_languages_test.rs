@@ -102,6 +102,17 @@ async fn n01_kotlin_generic_receiver_extends_no_declared_type() {
     assert!(!r.iter().any(|(s, _)| s == "function:gen"), "{r:?}");
 }
 
+#[tokio::test]
+async fn kotlin_object_can_receive_extension_members() {
+    let (_dir, ts) = index(&[("Obj.kt", "object Obj { fun own() {} }\nfun Obj.extra() {}")]).await;
+    let links = reopens(&ts).await;
+    assert!(
+        has(&links, "function:extra", "kotlin_object:Obj"),
+        "{links:?}"
+    );
+    assert_eq!(god_rows(&ts, "Obj").await, vec![(2, 0, 2)]);
+}
+
 // ---------------------------------------------------------------------------
 // Scala
 // ---------------------------------------------------------------------------
@@ -233,13 +244,51 @@ async fn p06_csharp_extension_on_partial_type_counts_once() {
 // PHP traits, Ruby mixins / refinements / reopenings
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn csharp_reopens_respects_qualified_receivers_and_skips_arrays() {
+    let (_dir, ts) = index(&[
+        (
+            "A.cs",
+            "namespace A; public class Foo { public void Own() {} }",
+        ),
+        (
+            "B.cs",
+            "namespace B; public class Foo { public void Own() {} }",
+        ),
+        (
+            "Extensions.cs",
+            "public static class Extensions {
+                public static void Extra(this global::B.Foo value) {}
+                public static void ArrayExtra(this B.Foo[] values) {}
+                public static void Missing(this C.Foo value) {}
+                public static void Ambiguous(this Foo value) {}
+            }",
+        ),
+    ])
+    .await;
+    assert_eq!(god_rows(&ts, "Foo").await, vec![(2, 0, 2), (1, 0, 1)]);
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    let target = nodes
+        .iter()
+        .find(|n| n.name == "Foo" && n.file_path == "B.cs")
+        .unwrap();
+    let source = nodes.iter().find(|n| n.name == "Extra").unwrap();
+    let links = ts.db().get_edges_by_kind(EdgeKind::Reopens).await.unwrap();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].source, source.id);
+    assert_eq!(links[0].target, target.id);
+}
+
 #[cfg(feature = "lang-php")]
 #[tokio::test]
 async fn p07_php_trait_members_count_in_the_using_class() {
     let (_d, ts) = index(&[
         (
             "Ext.php",
-            "<?php\ntrait Ext {\n    public function extra() {}\n}\n",
+            "<?php\ntrait Layer { public function nested() {} }
+            trait Left { use Layer; }
+            trait Right { use Layer; }
+            trait Ext { use Left, Right; public function extra() {} }",
         ),
         (
             "Foo.php",
@@ -249,7 +298,7 @@ async fn p07_php_trait_members_count_in_the_using_class() {
     .await;
     let i = edges(&ts, EdgeKind::Implements).await;
     assert!(has(&i, "class:Foo", "trait:Ext"), "{i:?}");
-    assert_eq!(god_rows(&ts, "Foo").await, vec![(2, 1, 3)]);
+    assert_eq!(god_rows(&ts, "Foo").await, vec![(3, 1, 4)]);
 }
 
 #[cfg(feature = "lang-ruby")]
@@ -447,6 +496,54 @@ async fn p16_typescript_augmentation_and_prototype_method_count_once() {
     let r = reopens(&ts).await;
     assert!(has(&r, "interface:Foo", "class:Foo"), "{r:?}");
     assert_eq!(god_rows(&ts, "Foo").await, vec![(2, 1, 3)]);
+}
+
+#[tokio::test]
+async fn typescript_augmentation_only_links_to_the_named_module() {
+    let (_dir, ts) = index(&[
+        ("src/a.ts", "export class Foo { own() {} }"),
+        ("src/b.ts", "export class Foo { own() {} }"),
+        (
+            "src/augment.ts",
+            "export {}; declare module './b.js' { interface Foo { extra(): void } }",
+        ),
+        (
+            "src/a.d.ts",
+            "declare module 'first' { interface Foo { fromA(): void } }",
+        ),
+        (
+            "src/b.d.ts",
+            "declare module 'second' { interface Foo { fromB(): void } }",
+        ),
+        (
+            "src/pkg.ts",
+            "export {}; declare module 'second' { interface Foo { augmentsB(): void } }",
+        ),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    let path = |id: &str| {
+        nodes
+            .iter()
+            .find(|node| node.id == id)
+            .unwrap()
+            .file_path
+            .as_str()
+    };
+    let mut links: Vec<_> = ts
+        .db()
+        .get_edges_by_kind(EdgeKind::Reopens)
+        .await
+        .unwrap()
+        .iter()
+        .map(|edge| (path(&edge.source), path(&edge.target)))
+        .collect();
+    links.sort_unstable();
+    assert_eq!(
+        links,
+        vec![("src/augment.ts", "src/b.ts"), ("src/pkg.ts", "src/b.d.ts")]
+    );
+    assert_eq!(god_rows(&ts, "Foo").await, vec![(2, 0, 2), (1, 0, 1)]);
 }
 
 #[tokio::test]

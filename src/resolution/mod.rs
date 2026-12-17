@@ -2,7 +2,7 @@
 //!
 //! The resolver borrows preloaded nodes; persistence stays with the caller.
 mod constants;
-mod js_specifier;
+pub(crate) mod js_specifier;
 mod resolver;
 mod touched;
 mod variants;

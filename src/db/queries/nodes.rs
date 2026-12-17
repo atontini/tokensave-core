@@ -1094,6 +1094,7 @@ impl Database {
     /// function's up to its body), so the column is bounded for these rows.
     /// C# type declarations, methods, fields and properties keep theirs for
     /// the same reason (#642): base lists, return types and member types.
+    /// VB.NET type headers retain the Partial modifier for reopening ties.
     /// Swift types, extensions and callables keep theirs too: the resolver
     /// walks inheritance clauses and matches call-site argument labels against
     /// parameter lists. The Swift extractor caps them at
@@ -1115,6 +1116,8 @@ impl Database {
                          WHEN file_path LIKE '%.cs'
                               AND kind IN ('class', 'inner_class', 'struct', 'interface', 'record',
                                            'function', 'method', 'field', 'csharp_property')
+                         THEN signature
+                         WHEN file_path LIKE '%.vb' AND kind IN ('class', 'struct', 'interface')
                          THEN signature
                          WHEN file_path LIKE '%.swift'
                               AND kind IN ('class', 'struct', 'enum', 'interface', 'extension',

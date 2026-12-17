@@ -209,8 +209,8 @@ public partial class Cart
 #[tokio::test]
 async fn csharp_god_class_merges_partial_parts() {
     let (_dir, ts) = init_temp_repo(&[
-        ("src/CartA.cs", CS_PARTIAL_A),
-        ("src/CartB.cs", CS_PARTIAL_B),
+        ("src/a/Cart.cs", CS_PARTIAL_A),
+        ("src/b/Cart.cs", CS_PARTIAL_B),
     ])
     .await;
 
@@ -230,4 +230,11 @@ async fn csharp_god_class_merges_partial_parts() {
         rows[0].1, 3,
         "Add, Remove and Clear are all methods of Cart"
     );
+    let filtered = ts
+        .get_god_classes(Some("src/b/"), 100)
+        .await
+        .expect("god classes filtered to the second part");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].0.id, rows[0].0.id);
+    assert_eq!(filtered[0].1, 3);
 }

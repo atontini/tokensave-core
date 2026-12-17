@@ -240,20 +240,23 @@ pub(crate) fn strip_type_arguments(name: &str) -> String {
     out
 }
 
-/// The simple name of the type an extension adds to: a Swift `extension`
-/// target or the `this` parameter type of a C# extension method. Type
-/// arguments, nullable / optional markers, array brackets and the
-/// namespace or outer-type qualification are dropped, so
-/// `global::App.Models.Offer?` and `Outer.Inner<T>` become `Offer` and
-/// `Inner`. Returns an empty string when nothing nameable remains.
-pub(crate) fn extended_type_name(text: &str) -> String {
+/// A named extension receiver, with generic arguments and nullability
+/// removed. Arrays and pointers have no corresponding declaration node.
+pub(crate) fn named_extension_receiver(text: &str) -> Option<String> {
     let bare = strip_type_arguments(text);
-    let bare = bare.trim_end_matches(['?', '!', '[', ']', '*']);
-    bare.rsplit(['.', ':'])
-        .next()
+    let bare = bare.trim().trim_end_matches(['?', '!']).trim_end();
+    (!bare.is_empty() && !bare.contains(['[', ']', '*'])).then(|| bare.to_string())
+}
+
+/// The simple spelling for extractors that emit an unqualified receiver.
+pub(crate) fn extended_type_name(text: &str) -> String {
+    named_extension_receiver(text)
+        .and_then(|bare| {
+            bare.rsplit(['.', ':'])
+                .next()
+                .map(|name| name.trim_start_matches('@').to_string())
+        })
         .unwrap_or_default()
-        .trim_start_matches('@')
-        .to_string()
 }
 
 /// A `reopens` reference from `from_id` (an extension member or container)
