@@ -9,8 +9,9 @@ cargo run --release -- --quick   # smoke run: scale 0.25, cap 500 ms
 cargo run --release -- --cap-ms 5000 --threads 1 --scale 2
 ```
 
-The report is Markdown on stdout. The exit code is 2 if two variants that
-completed left different edges.
+The report is Markdown on stdout. Exit code 2 means a completed variant left
+different edge IDs from the completed per-reference run. A cell is
+`inconclusive` if the reference timed out or no other variant completed.
 
 ## What it measures
 
@@ -24,17 +25,22 @@ completed left different edges.
   - one caller with 5,000 edges on distinct lines, unique target names;
   - the same caller with 10 popular target names.
 - **Cells:** each shape runs with and without `ANALYZE`, on fresh indexes and
-  with the proposed index on `edges(source, kind, line)`. The plan of the PR
-  statement is also printed for migrated databases and for a database
+  with `edges(source, kind, line)` replacing the two-column source index.
+  The plans for the earlier PR, the merged statement, and the site-first
+  follow-up are also printed for migrated databases and for databases
   missing `idx_edges_unique`.
 - **Variants:**
   - the PR's statement as of `473b4e3`;
   - the same statement with `CROSS JOIN`, caller first;
   - the same statement with `CROSS JOIN`, name first;
+  - the name-first statement that merged in `b63e87b`, including its indexed
+    `COALESCE(line, -1)` predicate;
+  - the site-first follow-up, which probes the entire site and checks the
+    target through its primary key;
   - the old per-reference `DELETE`;
   - a staged-keys CTE.
-- **Check:** every variant that completes must leave the same edges, compared
-  by count, sum of ids and sum of squared ids.
+- **Check:** compare the exact sorted surviving IDs against the completed old
+  per-reference run. The report counts deletions from that reference.
 
 ## How it runs
 
@@ -42,7 +48,7 @@ Fixtures are generated in SQLite in memory. Each test case gets a copy via
 the backup API. Shapes run in parallel, and a progress handler caps slow
 queries. Fast runs report the median of three trials.
 
-Reference times (full run / `--quick`):
+Historical reference times before adding the merged and site-first variants (full run / `--quick`):
 
 | Machine | Full | `--quick` |
 |---|---|---|

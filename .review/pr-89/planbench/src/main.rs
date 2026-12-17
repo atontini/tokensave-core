@@ -392,14 +392,18 @@ enum Variant {
     Pr,
     CrossSource,
     CrossName,
+    Merged,
+    SiteFirst,
     OldPerRef,
     Staged,
 }
 
-const VARIANTS: [Variant; 5] = [
+const VARIANTS: [Variant; 7] = [
     Variant::Pr,
     Variant::CrossSource,
     Variant::CrossName,
+    Variant::Merged,
+    Variant::SiteFirst,
     Variant::OldPerRef,
     Variant::Staged,
 ];
@@ -410,6 +414,8 @@ impl Variant {
             Variant::Pr => "PR 473b4e3",
             Variant::CrossSource => "CROSS caller first",
             Variant::CrossName => "CROSS name first",
+            Variant::Merged => "merged b63e87b",
+            Variant::SiteFirst => "site first",
             Variant::OldPerRef => "old per-reference",
             Variant::Staged => "staged CTE",
         }
@@ -436,6 +442,19 @@ impl Variant {
                  CROSS JOIN edges AS e ON e.source={s} AND e.target=n.id AND e.kind={kd} AND e.line={l}
                  WHERE e.resolved_by IS NOT NULL)"
             ),
+            Variant::Merged => format!(
+                "DELETE FROM edges WHERE id IN (SELECT e.id FROM json_each(?1) AS k
+                 CROSS JOIN nodes AS n ON n.name={n}
+                 CROSS JOIN edges AS e ON e.source={s} AND e.target=n.id AND e.kind={kd}
+                     AND COALESCE(e.line, -1)={l}
+                 WHERE e.resolved_by IS NOT NULL)"
+            ),
+            Variant::SiteFirst => format!(
+                "DELETE FROM edges WHERE id IN (SELECT e.id FROM json_each(?1) AS k
+                 CROSS JOIN edges AS e ON e.source={s} AND e.kind={kd} AND e.line={l}
+                 CROSS JOIN nodes AS n ON n.id=e.target AND +n.name={n}
+                 WHERE e.resolved_by IS NOT NULL)"
+            ),
             Variant::OldPerRef => "DELETE FROM edges WHERE source=?1 AND line=?2 AND kind=?3
                  AND resolved_by IS NOT NULL AND target IN (SELECT id FROM nodes WHERE name=?4)"
                 .to_string(),
@@ -457,7 +476,7 @@ impl Variant {
 #[derive(Clone, Copy, PartialEq)]
 enum IndexState {
     Fresh,
-    /// Adds the index the resolution plan proposes.
+    /// Replaces the old (source, kind) index with the site index.
     SourceKindLine,
     /// Databases migrated from old schemas keep these two extra indexes.
     Migrated,
@@ -469,7 +488,7 @@ impl IndexState {
     fn label(self) -> &'static str {
         match self {
             IndexState::Fresh => "fresh",
-            IndexState::SourceKindLine => "+ (source, kind, line)",
+            IndexState::SourceKindLine => "(source, kind, line)",
             IndexState::Migrated => "migrated",
             IndexState::NoUnique => "no idx_edges_unique",
         }
@@ -478,7 +497,8 @@ impl IndexState {
         match self {
             IndexState::Fresh => "",
             IndexState::SourceKindLine => {
-                "CREATE INDEX idx_edges_source_kind_line ON edges(source, kind, line);"
+                "CREATE INDEX idx_edges_source_kind_line ON edges(source, kind, line);
+                 DROP INDEX idx_edges_source_kind;"
             }
             IndexState::Migrated => {
                 "CREATE INDEX idx_edges_source ON edges(source); CREATE INDEX idx_edges_target ON edges(target);"
@@ -499,24 +519,68 @@ const INDEX_STATES: [IndexState; 4] = [
     IndexState::NoUnique,
 ];
 
-#[derive(Clone, Copy)]
 struct Run {
     ms: f64,
-    capped: bool,
-    /// (count, sum of ids, sum of id²) of the remaining edges: equal sets give equal values.
-    signature: Option<(i64, i64, i64)>,
+    remaining_ids: Option<Vec<i64>>,
 }
 
-fn signature(db: &Db) -> (i64, i64, i64) {
-    let mut st = db.prepare("SELECT count(*), total(id), total(id*id) FROM edges");
-    assert_eq!(st.step(), ffi::SQLITE_ROW);
-    unsafe {
-        (
-            ffi::sqlite3_column_int64(st.s, 0),
-            ffi::sqlite3_column_double(st.s, 1) as i64,
-            ffi::sqlite3_column_double(st.s, 2) as i64,
-        )
+impl Run {
+    fn capped(&self) -> bool {
+        self.remaining_ids.is_none()
     }
+}
+
+fn remaining_edges(db: &Db) -> Vec<i64> {
+    let mut statement = db.prepare("SELECT id FROM edges ORDER BY id");
+    let mut ids = Vec::new();
+    loop {
+        match statement.step() {
+            ffi::SQLITE_ROW => ids.push(statement.i64(0)),
+            ffi::SQLITE_DONE => return ids,
+            rc => panic!("read remaining edges: step rc={rc}: {}", db.errmsg()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verification {
+    Match,
+    Mismatch,
+    Inconclusive,
+}
+
+impl Verification {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Match => "yes",
+            Self::Mismatch => "**NO**",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+}
+
+/// Compare exact surviving IDs with the old per-reference DELETE. At least
+/// one non-reference variant and the reference must complete to report a match.
+fn verify_edges(runs: &[(Variant, Run)]) -> (Verification, Option<usize>) {
+    let Some(reference) = runs
+        .iter()
+        .find(|(variant, _)| *variant == Variant::OldPerRef)
+        .and_then(|(_, run)| run.remaining_ids.as_deref())
+    else {
+        return (Verification::Inconclusive, None);
+    };
+    let mut verification = Verification::Inconclusive;
+    for ids in runs
+        .iter()
+        .filter(|(variant, _)| *variant != Variant::OldPerRef)
+        .filter_map(|(_, run)| run.remaining_ids.as_deref())
+    {
+        if reference != ids {
+            return (Verification::Mismatch, Some(reference.len()));
+        }
+        verification = Verification::Match;
+    }
+    (verification, Some(reference.len()))
 }
 
 struct Inputs {
@@ -533,6 +597,9 @@ fn run_once(db: &Db, v: Variant, input: &Inputs, cap: Duration) -> Run {
     let start = Instant::now();
     let mut capped = false;
     let step = |st: &mut Stmt| -> bool {
+        if Instant::now() >= deadline {
+            return false;
+        }
         match st.step() {
             ffi::SQLITE_DONE => true,
             ffi::SQLITE_INTERRUPT => false,
@@ -565,21 +632,17 @@ fn run_once(db: &Db, v: Variant, input: &Inputs, cap: Duration) -> Run {
     }
     let ms = start.elapsed().as_secs_f64() * 1e3;
     db.set_deadline(None);
-    let sig = (!capped).then(|| signature(db));
+    let remaining_ids = (!capped).then(|| remaining_edges(db));
     drop(st);
     // An interrupted DELETE inside a transaction may already have rolled it back.
     let _ = db.try_exec("ROLLBACK");
-    Run {
-        ms,
-        capped,
-        signature: sig,
-    }
+    Run { ms, remaining_ids }
 }
 
 /// Fast runs are repeated (median of 3); slow ones are measured once.
 fn measure(db: &Db, v: Variant, input: &Inputs, cap: Duration) -> Run {
     let first = run_once(db, v, input, cap);
-    if first.capped || first.ms > 250.0 {
+    if first.capped() || first.ms > 250.0 {
         return first;
     }
     let mut runs = [
@@ -588,12 +651,13 @@ fn measure(db: &Db, v: Variant, input: &Inputs, cap: Duration) -> Run {
         run_once(db, v, input, cap),
     ];
     runs.sort_by(|a, b| a.ms.total_cmp(&b.ms));
-    runs[1]
+    let [_, median, _] = runs;
+    median
 }
 
 /// Compact plan of the PR statement: the access path of each table, and any full scan.
-fn plan(db: &Db, input: &Inputs) -> String {
-    let mut st = db.prepare(&format!("EXPLAIN QUERY PLAN {}", Variant::Pr.sql()));
+fn plan(db: &Db, input: &Inputs, variant: Variant) -> String {
+    let mut st = db.prepare(&format!("EXPLAIN QUERY PLAN {}", variant.sql()));
     st.bind_text(1, &input.batches[0]);
     let mut parts = Vec::new();
     while st.step() == ffi::SQLITE_ROW {
@@ -625,10 +689,10 @@ fn plan(db: &Db, input: &Inputs) -> String {
 struct Cell {
     analyze: bool,
     index: IndexState,
-    plan: String,
+    plans: [String; 3],
     runs: Vec<(Variant, Run)>,
-    deleted: Option<i64>,
-    mismatch: bool,
+    deleted: Option<usize>,
+    verification: Verification,
 }
 
 struct ShapeReport {
@@ -659,7 +723,7 @@ fn run_shape(shape: Shape, scale: f64, cap: Duration) -> ShapeReport {
             .collect(),
     };
     let build_ms = t0.elapsed().as_secs_f64() * 1e3;
-    let before = signature(&template).0;
+    let before = template.one_i64("SELECT count(*) FROM edges") as usize;
 
     let mut cells = Vec::new();
     for analyze in [false, true] {
@@ -670,23 +734,22 @@ fn run_shape(shape: Shape, scale: f64, cap: Duration) -> ShapeReport {
             if analyze {
                 db.exec("ANALYZE;");
             }
-            let plan = plan(&db, &input);
+            let plans = [Variant::Pr, Variant::Merged, Variant::SiteFirst]
+                .map(|variant| plan(&db, &input, variant));
             let mut runs = Vec::new();
             if index.timed() {
                 for v in VARIANTS {
                     runs.push((v, measure(&db, v, &input, cap)));
                 }
             }
-            let sigs: Vec<_> = runs.iter().filter_map(|(_, r)| r.signature).collect();
-            let mismatch = sigs.windows(2).any(|w| w[0] != w[1]);
-            let deleted = sigs.first().map(|s| before - s.0);
+            let (verification, surviving) = verify_edges(&runs);
             cells.push(Cell {
                 analyze,
                 index,
-                plan,
+                plans,
                 runs,
-                deleted,
-                mismatch,
+                deleted: surviving.map(|count| before - count),
+                verification,
             });
         }
     }
@@ -703,12 +766,57 @@ fn run_shape(shape: Shape, scale: f64, cap: Duration) -> ShapeReport {
 // ---------------------------------------------------------------- report
 
 fn fmt_run(r: &Run, cap: Duration) -> String {
-    if r.capped {
+    if r.capped() {
         format!("> {} ms ⏱", cap.as_millis())
     } else if r.ms < 10.0 {
         format!("{:.1} ms", r.ms)
     } else {
         format!("{:.0} ms", r.ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(remaining_ids: Option<&[i64]>) -> Run {
+        Run {
+            ms: 1.0,
+            remaining_ids: remaining_ids.map(<[i64]>::to_vec),
+        }
+    }
+
+    #[test]
+    fn exact_comparison_detects_sets_with_equal_count_sum_and_sum_of_squares() {
+        let runs = [
+            (Variant::OldPerRef, run(Some(&[1, 5, 6]))),
+            (Variant::SiteFirst, run(Some(&[2, 3, 7]))),
+        ];
+        assert_eq!(verify_edges(&runs), (Verification::Mismatch, Some(3)));
+    }
+
+    #[test]
+    fn requires_a_completed_reference_and_candidate() {
+        let runs = [
+            (Variant::OldPerRef, run(None)),
+            (Variant::SiteFirst, run(None)),
+        ];
+        assert_eq!(verify_edges(&runs), (Verification::Inconclusive, None));
+        let runs = [
+            (Variant::OldPerRef, run(None)),
+            (Variant::SiteFirst, run(Some(&[]))),
+        ];
+        assert_eq!(verify_edges(&runs), (Verification::Inconclusive, None));
+        let runs = [
+            (Variant::OldPerRef, run(Some(&[]))),
+            (Variant::SiteFirst, run(None)),
+        ];
+        assert_eq!(verify_edges(&runs), (Verification::Inconclusive, Some(0)));
+        let runs = [
+            (Variant::OldPerRef, run(Some(&[]))),
+            (Variant::SiteFirst, run(Some(&[]))),
+        ];
+        assert_eq!(verify_edges(&runs), (Verification::Match, Some(0)));
     }
 }
 
@@ -776,7 +884,7 @@ fn main() {
         for v in VARIANTS {
             let _ = write!(out, " {} |", v.label());
         }
-        let _ = writeln!(out, " deleted | same edges |");
+        let _ = writeln!(out, " deleted | completed variants match reference |");
         let _ = writeln!(out, "|---|---|{}---|---|", "---|".repeat(VARIANTS.len()));
         for c in r.cells.iter().filter(|c| c.index.timed()) {
             let _ = write!(
@@ -788,7 +896,7 @@ fn main() {
             let best = c
                 .runs
                 .iter()
-                .filter(|(_, r)| !r.capped)
+                .filter(|(_, r)| !r.capped())
                 .map(|(_, r)| r.ms)
                 .fold(f64::INFINITY, f64::min);
             for (v, run) in &c.runs {
@@ -804,30 +912,32 @@ fn main() {
                     Some(w) => {
                         if factor > w.2 {
                             w.2 = factor;
-                            w.3 = run.capped;
+                            w.3 = run.capped();
                         }
                     }
-                    None => worst.push((*v, c.index, factor, run.capped)),
+                    None => worst.push((*v, c.index, factor, run.capped())),
                 }
             }
-            if c.mismatch {
+            if c.verification == Verification::Mismatch {
                 mismatches += 1;
             }
             let _ = writeln!(
                 out,
                 " {} | {} |",
                 c.deleted.map_or("–".into(), |d| d.to_string()),
-                if c.mismatch { "**NO**" } else { "yes" }
+                c.verification.label()
             );
         }
-        let _ = writeln!(out, "\nPlan of the PR statement:\n");
+        let _ = writeln!(out, "\nPlans:\n");
         for c in &r.cells {
             let _ = writeln!(
                 out,
-                "- ANALYZE {}, {}: {}",
+                "- ANALYZE {}, {}: earlier PR: {}. Merged: {}. Site first: {}.",
                 if c.analyze { "yes" } else { "no" },
                 c.index.label(),
-                c.plan
+                c.plans[0],
+                c.plans[1],
+                c.plans[2],
             );
         }
         let _ = writeln!(out);
@@ -838,7 +948,7 @@ fn main() {
     );
     let _ = writeln!(
         out,
-        "| variant | fresh indexes | + (source, kind, line) |\n|---|---|---|"
+        "| variant | fresh indexes | (source, kind, line) |\n|---|---|---|"
     );
     for v in VARIANTS {
         let get = |i: IndexState| {
