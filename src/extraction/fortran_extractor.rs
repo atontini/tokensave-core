@@ -66,10 +66,82 @@ impl FortranExtractor {
         // Walk the AST.
         let root = tree.root_node();
         Self::visit_children(&mut state, root);
+        Self::link_type_bound_procedures(&mut state, root);
 
         state.node_stack.pop();
 
         state.build_result(start)
+    }
+
+    /// Links each procedure bound to a derived type in this file
+    /// (`procedure :: own`, `procedure :: run => foo_run` after `contains`
+    /// in `type :: Foo`) to that type with a `reopens` reference, so the
+    /// type-bound procedure counts as a member of `Foo`. Fortran names are
+    /// case-insensitive.
+    fn link_type_bound_procedures(state: &mut ExtractionState, root: TsNode<'_>) {
+        let mut bindings: Vec<(String, String, u32, u32)> = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "derived_type_definition" {
+                let type_name = find_child_by_kind(node, "derived_type_statement")
+                    .and_then(|st| find_child_by_kind(st, "type_name"));
+                let procedures = find_child_by_kind(node, "derived_type_procedures");
+                if let (Some(type_name), Some(procedures)) = (type_name, procedures) {
+                    let type_text = state.node_text(type_name);
+                    let mut c = procedures.walk();
+                    for statement in procedures.named_children(&mut c) {
+                        if statement.kind() != "procedure_statement" {
+                            continue;
+                        }
+                        let Some(declarator) = statement.child_by_field_name("declarator") else {
+                            continue;
+                        };
+                        // `run => foo_run` binds `foo_run`; a bare name binds itself.
+                        let target = if declarator.kind() == "binding" {
+                            find_child_by_kind(declarator, "method_name")
+                        } else {
+                            Some(declarator)
+                        };
+                        if let Some(target) = target {
+                            bindings.push((
+                                state.node_text(target).to_ascii_lowercase(),
+                                type_text.clone(),
+                                type_name.start_position().row as u32,
+                                type_name.start_position().column as u32,
+                            ));
+                        }
+                    }
+                }
+            }
+            let mut c = node.walk();
+            stack.extend(node.named_children(&mut c));
+        }
+        if bindings.is_empty() {
+            return;
+        }
+        let mut refs = Vec::new();
+        for node in &state.nodes {
+            if !matches!(
+                node.kind,
+                NodeKind::Function | NodeKind::Method | NodeKind::Procedure
+            ) {
+                continue;
+            }
+            let lower = node.name.to_ascii_lowercase();
+            for (procedure, type_name, line, column) in &bindings {
+                if *procedure == lower {
+                    refs.push(UnresolvedRef {
+                        from_node_id: node.id.clone(),
+                        reference_name: type_name.clone(),
+                        reference_kind: EdgeKind::Reopens,
+                        line: *line,
+                        column: *column,
+                        file_path: state.file_path.clone(),
+                    });
+                }
+            }
+        }
+        state.unresolved_refs.extend(refs);
     }
 
     /// Parse source code into a tree-sitter AST.

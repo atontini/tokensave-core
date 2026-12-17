@@ -6,7 +6,7 @@ use std::time::Instant;
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
 use crate::extraction::complexity::{count_complexity, ComplexityConfig};
-use crate::extraction::ts_state::ExtractionState;
+use crate::extraction::ts_state::{extension_ref, ExtractionState};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
@@ -743,8 +743,53 @@ impl VbNetExtractor {
 
         Self::extract_annotations_from_children(state, node, &id);
 
+        // An `<Extension()>` method extends the type of its first parameter.
+        Self::extract_extension_receiver(state, node, &id);
+
         // Extract call sites from method body.
         Self::extract_call_sites_from_children(state, node, &id);
+    }
+
+    /// Records a `reopens` reference from an `<Extension>` method
+    /// (`System.Runtime.CompilerServices.Extension`, any qualification) to
+    /// the type of its first parameter, so the method counts towards it.
+    fn extract_extension_receiver(state: &mut ExtractionState, node: TsNode<'_>, id: &str) {
+        let is_extension = node.child_by_field_name("attributes").is_some_and(|block| {
+            let mut c = block.walk();
+            let found = block.named_children(&mut c).any(|attr| {
+                attr.kind() == "attribute"
+                    && attr.child_by_field_name("name").is_some_and(|n| {
+                        let text = state.node_text(n);
+                        let last = text.rsplit('.').next().unwrap_or("");
+                        last.eq_ignore_ascii_case("Extension")
+                            || last.eq_ignore_ascii_case("ExtensionAttribute")
+                    })
+            });
+            found
+        });
+        if !is_extension {
+            return;
+        }
+        let Some(first_type) = node
+            .child_by_field_name("parameters")
+            .and_then(|ps| {
+                let mut c = ps.walk();
+                let first = ps.named_children(&mut c).find(|p| p.kind() == "parameter");
+                first
+            })
+            .and_then(|p| {
+                let mut c = p.walk();
+                let clause = p.named_children(&mut c).find(|ch| ch.kind() == "as_clause");
+                clause
+            })
+            .and_then(|clause| clause.child_by_field_name("type"))
+        else {
+            return;
+        };
+        let text = state.node_text(first_type);
+        if let Some(r) = extension_ref(id, &text, &[], first_type, &state.file_path) {
+            state.unresolved_refs.push(r);
+        }
     }
 
     /// Extract a constructor declaration (Sub New).

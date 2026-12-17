@@ -1144,6 +1144,26 @@ impl Database {
         .await
     }
 
+    /// Whether the indexed rows of `file_path` declare an Objective-C class
+    /// part (`@interface` or `@implementation`). A `.h` header is C, C++ or
+    /// Objective-C; only an Objective-C one can change the reopening table.
+    pub(crate) async fn file_declares_objc_parts(&self, file_path: &str) -> Result<bool> {
+        let mut rows = self
+            .conn()
+            .query(
+                "SELECT 1 FROM nodes WHERE file_path = ?1 AND kind IN ('class', 'impl')
+                   AND (signature LIKE '@interface%' OR signature LIKE '@implementation%')
+                 LIMIT 1",
+                params![file_path],
+            )
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to query Objective-C parts: {e}"),
+                operation: "file_declares_objc_parts".to_string(),
+            })?;
+        Ok(matches!(rows.next().await, Ok(Some(_))))
+    }
+
     /// The identifying fields of a file's nodes, for the incremental-resolution
     /// touched-name set (#484).
     ///

@@ -945,6 +945,34 @@ impl PhpExtractor {
     }
 
     /// Visit class body, dispatching on member kinds.
+    /// A `use Ext, \App\Other;` inside a class, trait or enum body copies
+    /// the traits' members into it: link the type to each trait with
+    /// `implements`, so the trait members count towards the type.
+    fn push_trait_uses(state: &mut ExtractionState, use_decl: TsNode<'_>) {
+        let Some(owner) = state.parent_node_id().map(str::to_string) else {
+            return;
+        };
+        let mut cursor = use_decl.walk();
+        for child in use_decl.named_children(&mut cursor) {
+            if !matches!(child.kind(), "name" | "qualified_name") {
+                continue;
+            }
+            let text = state.node_text(child);
+            let trait_name = text.rsplit('\\').next().unwrap_or("").trim().to_string();
+            if trait_name.is_empty() {
+                continue;
+            }
+            state.unresolved_refs.push(UnresolvedRef {
+                from_node_id: owner.clone(),
+                reference_name: trait_name,
+                reference_kind: EdgeKind::Implements,
+                line: child.start_position().row as u32,
+                column: child.start_position().column as u32,
+                file_path: state.file_path.clone(),
+            });
+        }
+    }
+
     fn visit_class_body(state: &mut ExtractionState, node: TsNode<'_>) {
         let mut cursor = node.walk();
         if cursor.goto_first_child() {
@@ -954,7 +982,10 @@ impl PhpExtractor {
                     "method_declaration" => Self::visit_method(state, child),
                     "property_declaration" => Self::visit_property_declaration(state, child),
                     "const_declaration" => Self::visit_const_declaration(state, child),
-                    "use_declaration" => Self::visit_use_declaration(state, child),
+                    "use_declaration" => {
+                        Self::visit_use_declaration(state, child);
+                        Self::push_trait_uses(state, child);
+                    }
                     _ => {}
                 }
                 if !cursor.goto_next_sibling() {

@@ -50,10 +50,36 @@ fn is_ruby_source(path: &str) -> bool {
 
 /// C# source whose every change rebuilds the reopening table, which links
 /// the declarations of a `partial` type across files (#1310).
-fn is_csharp_source(path: &str) -> bool {
+/// Whether a file can declare a part of a type that `rebuild_reopenings`
+/// links by name: C# and VB.NET partial types, Objective-C categories and
+/// implementations, reopened Perl packages. A `.h` header is shared by C,
+/// C++ and Objective-C, so it is checked by content instead (see
+/// [`is_c_header`] and [`declares_objc_parts`]).
+fn is_reopening_source(path: &str) -> bool {
+    std::path::Path::new(path).extension().is_some_and(|ext| {
+        ["cs", "vb", "m", "mm", "pm", "pl"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    })
+}
+
+/// A `.h` header, which may hold C, C++ or Objective-C.
+fn is_c_header(path: &str) -> bool {
     std::path::Path::new(path)
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("cs"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("h"))
+}
+
+/// Whether extracted nodes declare an Objective-C class part
+/// (`@interface` or `@implementation`), the only header content the
+/// reopening table depends on.
+fn declares_objc_parts(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| {
+        matches!(n.kind, NodeKind::Class | NodeKind::Impl)
+            && n.signature.as_deref().is_some_and(|sig| {
+                sig.starts_with("@interface") || sig.starts_with("@implementation")
+            })
+    })
 }
 
 fn is_ruby_template(path: &str) -> bool {
@@ -1570,7 +1596,16 @@ impl TokenSave {
         // canonical form is forward-slash (#87).
         let file_paths = normalize_rel_paths(file_paths);
         let mut ruby_changed = file_paths.iter().any(|path| is_ruby_source(path));
-        let csharp_changed = file_paths.iter().any(|path| is_csharp_source(path));
+        let mut reopening_changed = file_paths.iter().any(|path| is_reopening_source(path));
+        // A header changes the reopening table when it declared Objective-C
+        // class parts before this sync (read before its rows are deleted)
+        // or declares them after it (checked on extraction below).
+        for path in file_paths.iter().filter(|path| is_c_header(path)) {
+            if reopening_changed {
+                break;
+            }
+            reopening_changed |= self.db.file_declares_objc_parts(path).await?;
+        }
 
         // Files deleted from disk produce no extraction, so the replace-on-
         // reindex path below would never drop their rows — prune them here,
@@ -1682,6 +1717,7 @@ impl TokenSave {
             touched.touch_file(&file_path);
             let old_nodes = self.db.touched_nodes_by_file(&file_path).await?;
             ruby_changed |= template_changes_reopenings(&file_path, &old_nodes, &result.nodes);
+            reopening_changed |= is_c_header(&file_path) && declares_objc_parts(&result.nodes);
             touched.touch_nodes(&old_nodes);
             touched.touch_nodes(&node_touch_records(&result.nodes));
             self.touch_java_surface(&mut touched, &file_path, &result.nodes)
@@ -1778,7 +1814,7 @@ impl TokenSave {
             }
         }
 
-        if ruby_changed || csharp_changed {
+        if ruby_changed || reopening_changed {
             self.db.rebuild_reopenings().await?;
         }
         self.rebuild_rails_routes_best_effort(ruby_changed).await;
@@ -2201,11 +2237,24 @@ impl TokenSave {
             .chain(stale.iter())
             .chain(new_files.iter())
             .any(|path| is_ruby_source(path));
-        let csharp_changed = removed
+        let mut reopening_changed = removed
             .iter()
             .chain(stale.iter())
             .chain(new_files.iter())
-            .any(|path| is_csharp_source(path));
+            .any(|path| is_reopening_source(path));
+        // Removed or stale headers: their indexed rows show whether they
+        // declared Objective-C class parts; new and re-extracted headers are
+        // checked on extraction below.
+        for path in removed
+            .iter()
+            .chain(stale.iter())
+            .filter(|path| is_c_header(path))
+        {
+            if reopening_changed {
+                break;
+            }
+            reopening_changed |= self.db.file_declares_objc_parts(path).await?;
+        }
 
         // Remove deleted files
         for path in &removed {
@@ -2294,6 +2343,7 @@ impl TokenSave {
             touched.touch_file(&file_path);
             let old_nodes = self.db.touched_nodes_by_file(&file_path).await?;
             ruby_changed |= template_changes_reopenings(&file_path, &old_nodes, &result.nodes);
+            reopening_changed |= is_c_header(&file_path) && declares_objc_parts(&result.nodes);
             touched.touch_nodes(&old_nodes);
             touched.touch_nodes(&node_touch_records(&result.nodes));
             self.touch_java_surface(&mut touched, &file_path, &result.nodes)
@@ -2440,7 +2490,7 @@ impl TokenSave {
         }
 
         let edge_span = crate::profile::span(SyncPhase::EdgeBuild);
-        if ruby_changed || csharp_changed {
+        if ruby_changed || reopening_changed {
             self.db.rebuild_reopenings().await?;
         }
         self.rebuild_rails_routes_best_effort(

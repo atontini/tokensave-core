@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
 use crate::extraction::complexity::{count_complexity, KOTLIN_COMPLEXITY};
-use crate::extraction::ts_state::find_child_by_kind;
+use crate::extraction::ts_state::{extension_ref, find_child_by_kind};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
@@ -1014,6 +1014,9 @@ impl KotlinExtractor {
         };
         state.nodes.push(graph_node);
 
+        // An extension function (`fun Foo.x()`) belongs to its receiver type.
+        Self::push_receiver_ref(state, node, &id);
+
         if let Some(parent_id) = state.parent_node_id() {
             state.edges.push(Edge {
                 source: parent_id.to_string(),
@@ -1111,6 +1114,8 @@ impl KotlinExtractor {
             parent_id: None,
         };
         state.nodes.push(graph_node);
+        // An extension property (`val Foo.x`) belongs to its receiver type.
+        Self::push_receiver_ref(state, node, &id);
 
         if let Some(parent_id) = state.parent_node_id() {
             state.edges.push(Edge {
@@ -1216,6 +1221,30 @@ impl KotlinExtractor {
 
     /// Check if a `function_declaration` is an extension function.
     /// Extension functions have a `user_type` child followed by a "." token before the name.
+    /// Records a `reopens` reference from an extension function or property
+    /// to its receiver type (`fun Foo.x()`, `val Foo.y`), so the member
+    /// counts towards `Foo`. A receiver that is one of the declaration's own
+    /// type parameters (`fun <T> T.x()`) names no declared type.
+    fn push_receiver_ref(state: &mut ExtractionState, node: TsNode<'_>, id: &str) {
+        let Some(receiver) = node.child_by_field_name("receiver") else {
+            return;
+        };
+        let type_params: Vec<String> = find_child_by_kind(node, "type_parameters")
+            .map(|tps| {
+                let mut c = tps.walk();
+                tps.named_children(&mut c)
+                    .filter_map(|tp| find_child_by_kind(tp, "type_identifier"))
+                    .map(|ti| state.node_text(ti))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // `List<Foo>.x()` extends `List`; only the outer type is the receiver.
+        let text = state.node_text(receiver);
+        if let Some(r) = extension_ref(id, &text, &type_params, receiver, &state.file_path) {
+            state.unresolved_refs.push(r);
+        }
+    }
+
     fn is_extension_function(node: TsNode<'_>) -> bool {
         let mut found_user_type = false;
         let mut cursor = node.walk();

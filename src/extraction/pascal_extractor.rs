@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
 use crate::extraction::complexity::{count_complexity, PASCAL_COMPLEXITY};
-use crate::extraction::ts_state::find_child_by_kind;
+use crate::extraction::ts_state::{extension_ref, find_child_by_kind};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
@@ -719,6 +719,16 @@ impl PascalExtractor {
         };
         state.nodes.push(graph_node);
 
+        // `TFooHelper = class helper for TFoo` (or `record helper for`) adds
+        // its methods to `TFoo`; the helper stays a type alias node.
+        if let Some(target) = find_child_by_kind(decl_node, "declHelper")
+            .and_then(|helper| find_child_by_kind(helper, "typeref"))
+        {
+            let text = state.node_text(target);
+            if let Some(r) = extension_ref(&id, &text, &[], target, &state.file_path) {
+                state.unresolved_refs.push(r);
+            }
+        }
         // Contains edge from parent.
         if let Some(parent_id) = state.parent_node_id() {
             state.edges.push(Edge {

@@ -172,6 +172,7 @@ impl ElixirExtractor {
             }
             Some("defmacro" | "defmacrop") => Self::visit_defmacro(state, node),
             Some("defstruct") => Self::visit_defstruct(state, node),
+            Some("defimpl") => Self::visit_defimpl(state, node),
             Some("import" | "require" | "use" | "alias") => {
                 Self::visit_use(state, node);
             }
@@ -210,6 +211,25 @@ impl ElixirExtractor {
         if let Some(body) = Self::find_do_block(node) {
             Self::extract_calls(state, body, &owner);
         }
+    }
+
+    /// `defimpl Proto, for: T do … end`: the functions it defines are
+    /// linked to `T`. Without `for:` (a `defimpl` nested in `defmodule T`)
+    /// the target is the enclosing module.
+    fn visit_defimpl(state: &mut ExtractionState, node: TsNode<'_>) {
+        let explicit = find_for_target(state, node);
+        let target = explicit.or_else(|| {
+            state.node_stack.last().map(|(name, _)| {
+                (
+                    name.clone(),
+                    node.start_position().row as u32,
+                    node.start_position().column as u32,
+                )
+            })
+        });
+        let outer = std::mem::replace(&mut state.extension_receiver, target);
+        Self::visit_children(state, node);
+        state.extension_receiver = outer;
     }
 
     fn visit_defmodule(state: &mut ExtractionState, node: TsNode<'_>) {
@@ -316,6 +336,19 @@ impl ElixirExtractor {
             parent_id: None,
         };
         state.nodes.push(graph_node);
+
+        // A `def` inside `defimpl Proto, for: T do … end` implements the
+        // protocol for `T`: link it to `T`.
+        if let Some((target, line, column)) = state.extension_receiver.clone() {
+            state.unresolved_refs.push(UnresolvedRef {
+                from_node_id: id.clone(),
+                reference_name: target,
+                reference_kind: EdgeKind::Reopens,
+                line,
+                column,
+                file_path: state.file_path.clone(),
+            });
+        }
 
         if let Some(parent_id) = state.parent_node_id() {
             state.edges.push(Edge {
@@ -710,4 +743,36 @@ impl crate::extraction::LanguageExtractor for ElixirExtractor {
             Self::extract_elixir(file_path, source)
         }
     }
+}
+
+/// The `for:` target of a `defimpl` call, with its position.
+fn find_for_target(state: &ExtractionState, node: TsNode<'_>) -> Option<(String, u32, u32)> {
+    let mut cursor = node.walk();
+    let arguments = node
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "arguments")?;
+    let mut c = arguments.walk();
+    let keywords: Vec<TsNode<'_>> = arguments
+        .named_children(&mut c)
+        .filter(|k| k.kind() == "keywords")
+        .collect();
+    for keyword_list in keywords {
+        let mut pc = keyword_list.walk();
+        for pair in keyword_list.named_children(&mut pc) {
+            let (Some(key), Some(value)) = (
+                pair.child_by_field_name("key"),
+                pair.child_by_field_name("value"),
+            ) else {
+                continue;
+            };
+            if state.node_text(key).trim() == "for:" {
+                return Some((
+                    state.node_text(value),
+                    value.start_position().row as u32,
+                    value.start_position().column as u32,
+                ));
+            }
+        }
+    }
+    None
 }

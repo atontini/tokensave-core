@@ -1459,6 +1459,12 @@ impl<'a> ReferenceResolver<'a> {
     pub fn create_edges(&self, resolved: &[ResolvedRef]) -> Vec<Edge> {
         let mut edges: Vec<Edge> = resolved
             .iter()
+            // A declaration never reopens itself (an Objective-C category or
+            // a Ruby reopening naming its own type).
+            .filter(|r| {
+                !(r.original.reference_kind == EdgeKind::Reopens
+                    && r.original.from_node_id == r.target_node_id)
+            })
             .map(|r| Edge {
                 source: r.original.from_node_id.clone(),
                 target: r.target_node_id.clone(),
@@ -2640,6 +2646,7 @@ impl<'a> ReferenceResolver<'a> {
     /// associated type named by a bare type.
     fn is_candidate(&self, uref: &UnresolvedRef, node: &Node) -> bool {
         kind_compatible(uref, &node.kind)
+            && (uref.reference_kind != EdgeKind::Reopens || node.id != uref.from_node_id)
             && !self.is_own_type_via_other_value(uref, node)
             && !self.is_associated_type_of_bare_type_ref(uref, node)
             && !is_foreign_private_swift(uref, node)
@@ -2830,9 +2837,7 @@ impl<'a> ReferenceResolver<'a> {
         // Multiple candidates -- score them. A single winner is the answer; a
         // tie is recorded as an ambiguity instead of resolved arbitrarily.
         let winners = Self::find_best_matches(uref, candidates, &self.import_index);
-        let [best] = winners.as_slice() else {
-            return None;
-        };
+        let best = single_or_reopened_part(uref, &winners)?;
         if is_unsupported_declaration(uref, best, candidates, &self.node_id_cache) {
             return None;
         }
@@ -2941,9 +2946,7 @@ impl<'a> ReferenceResolver<'a> {
         }
 
         let winners = Self::find_best_matches(uref, candidates, &self.import_index);
-        let [best] = winners.as_slice() else {
-            return None;
-        };
+        let best = single_or_reopened_part(uref, &winners)?;
         if is_unsupported_declaration(uref, best, candidates, &self.node_id_cache) {
             return None;
         }
@@ -3671,22 +3674,34 @@ fn kind_compatible(uref: &UnresolvedRef, target_kind: &NodeKind) -> bool {
             target_kind,
             NodeKind::Struct | NodeKind::Enum | NodeKind::Union
         ),
-        // A Swift `extension` adds to a class, struct, enum or protocol; a C#
-        // extension method (`this T x`) adds to a class, struct, record,
-        // interface or enum. A same-named method or property is never the
-        // receiver.
-        EdgeKind::Reopens if is_swift(&uref.file_path) => matches!(
-            target_kind,
-            NodeKind::Class | NodeKind::Struct | NodeKind::Enum | NodeKind::Interface
-        ),
-        EdgeKind::Reopens if lang_from_path(&uref.file_path) == "csharp" => matches!(
-            target_kind,
-            NodeKind::Class
-                | NodeKind::Struct
-                | NodeKind::Record
-                | NodeKind::Interface
-                | NodeKind::Enum
-        ),
+        // Every other language links an extension member or container
+        // (a Swift or Dart `extension`, a C# / VB.NET / Kotlin / Scala
+        // extension method, an Objective-C or ABAP implementation part, a
+        // C++ out-of-line definition, …) to the type it adds to. Only a type
+        // declaration can receive members; a same-named method, property or
+        // namespace never does. Ruby, Perl and Elixir add to modules too, and
+        // a Scala extension may target a trait.
+        EdgeKind::Reopens => {
+            matches!(
+                target_kind,
+                NodeKind::Class
+                    | NodeKind::InnerClass
+                    | NodeKind::Struct
+                    | NodeKind::Enum
+                    | NodeKind::Interface
+                    | NodeKind::Record
+                    | NodeKind::Union
+                    | NodeKind::DataClass
+                    | NodeKind::SealedClass
+                    | NodeKind::CaseClass
+                    | NodeKind::PascalRecord
+                    | NodeKind::Mixin
+            ) || (matches!(target_kind, NodeKind::Trait)
+                && lang_from_path(&uref.file_path) == "scala")
+                || (matches!(target_kind, NodeKind::Module)
+                    && (matches!(lang_from_path(&uref.file_path), "ruby" | "perl")
+                        || is_elixir_path(&uref.file_path)))
+        }
         EdgeKind::Implements | EdgeKind::Extends | EdgeKind::DerivesMacro => {
             matches!(
                 target_kind,
@@ -3951,6 +3966,34 @@ fn resolve_from_filtered<'a>(
 /// `test_ruby_incremental_sync_graph_matches_full_reindex`. Anything added to
 /// this list needs the same before/after measurement Python got, not an
 /// argument from resemblance.
+/// The winner of a scored match: the lone best candidate, or, for a
+/// `reopens` reference, the first (by path and line) of several equally good
+/// parts of one type. The parts of a C# / VB.NET partial type, or the main
+/// interface and a category of an Objective-C class, are the same type, so a
+/// tie between them is no ambiguity; the god-class query reaches the type's
+/// canonical part from any of them.
+fn single_or_reopened_part<'n>(uref: &UnresolvedRef, winners: &'n [Node]) -> Option<&'n Node> {
+    match winners {
+        [best] => Some(best),
+        [first, rest @ ..]
+            if uref.reference_kind == EdgeKind::Reopens
+                && rest.iter().all(|n| n.name == first.name) =>
+        {
+            winners
+                .iter()
+                .min_by(|a, b| (&a.file_path, a.start_line).cmp(&(&b.file_path, b.start_line)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `path` is an Elixir source or script (`.ex`, `.exs`).
+fn is_elixir_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ex") || ext.eq_ignore_ascii_case("exs"))
+}
+
 fn bare_name_needs_evidence(lang: &str) -> bool {
     matches!(lang, "python" | "javascript" | "typescript")
 }
@@ -4074,9 +4117,7 @@ fn resolve_from_filtered_named(
     // A lone winner resolves; a tie resolves to nothing and is reported
     // by `explain_ambiguity` with its candidates.
     let winners = ReferenceResolver::find_best_matches(uref, kind_filtered, import_index);
-    let [best] = winners.as_slice() else {
-        return None;
-    };
+    let best = single_or_reopened_part(uref, &winners)?;
     if is_unsupported_declaration(uref, best, kind_filtered, node_by_id) {
         return None;
     }

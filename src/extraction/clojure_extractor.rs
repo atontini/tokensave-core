@@ -104,6 +104,7 @@ impl ClojureExtractor {
             "defprotocol" | "defrecord" | "deftype" | "definterface" => {
                 Self::visit_deftype(state, node);
             }
+            "extend-type" | "extend-protocol" => Self::visit_extend(state, node, head),
             "require" | "use" | "import" => Self::visit_require(state, node),
             _ => Self::visit_children(state, node),
         }
@@ -330,6 +331,114 @@ impl ClojureExtractor {
                 resolved_by: None,
             });
         }
+    }
+
+    /// `(extend-type T Proto (m [this] …) …)` and
+    /// `(extend-protocol P T1 (m [this] …) T2 (m [this] …))`: each method
+    /// implementation becomes a method linked with `reopens` to the type it
+    /// is written for. In `extend-type` the bare symbols after the type name
+    /// are protocols; in `extend-protocol` they switch the target type.
+    fn visit_extend(state: &mut ExtractionState, node: TsNode<'_>, head: &str) {
+        let mut cursor = node.walk();
+        let children: Vec<TsNode<'_>> = node.named_children(&mut cursor).collect();
+        // children[0] is the head symbol.
+        let mut target: Option<(String, u32, u32)> = None;
+        let mut seen_first_symbol = false;
+        for child in children.iter().skip(1) {
+            match child.kind() {
+                "sym_lit" => {
+                    let text = state.node_text(*child);
+                    let is_target = match head {
+                        // `extend-type T P1 P2`: only the first symbol is the type.
+                        "extend-type" => !seen_first_symbol,
+                        // `extend-protocol P T1 … T2 …`: every symbol after the
+                        // protocol is a type.
+                        _ => seen_first_symbol,
+                    };
+                    if is_target {
+                        target = Some((
+                            text,
+                            child.start_position().row as u32,
+                            child.start_position().column as u32,
+                        ));
+                    }
+                    seen_first_symbol = true;
+                }
+                "list_lit" => {
+                    if let Some(owner) = target.clone() {
+                        Self::push_extension_method(state, *child, owner);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A protocol method implementation `(m [this …] body)` written for
+    /// `owner` outside the type's body.
+    fn push_extension_method(
+        state: &mut ExtractionState,
+        list: TsNode<'_>,
+        (owner, owner_line, owner_column): (String, u32, u32),
+    ) {
+        let Some(name) = Self::first_sym(state, list) else {
+            return;
+        };
+        let start_line = list.start_position().row as u32;
+        let id = generate_node_id(&state.file_path, &NodeKind::Method, &name, start_line);
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::Method,
+            name: name.clone(),
+            qualified_name: format!("{}::{}/{}", state.qualified_prefix(), owner, name),
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line: list.end_position().row as u32,
+            start_column: list.start_position().column as u32,
+            end_column: list.end_position().column as u32,
+            signature: Self::first_line(state, list),
+            docstring: None,
+            visibility: Visibility::Pub,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+        let reference_name = owner.rsplit(['/', '.']).next().unwrap_or("").to_string();
+        if !reference_name.is_empty() {
+            state.unresolved_refs.push(UnresolvedRef {
+                from_node_id: id.clone(),
+                reference_name,
+                reference_kind: EdgeKind::Reopens,
+                line: owner_line,
+                column: owner_column,
+                file_path: state.file_path.clone(),
+            });
+        }
+        // `(m [this] body…)`: skip the name and the argument vector.
+        Self::extract_calls(state, list, &id, 2);
     }
 
     fn visit_require(state: &mut ExtractionState, node: TsNode<'_>) {

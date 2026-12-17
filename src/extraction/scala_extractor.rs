@@ -30,6 +30,9 @@ struct ExtractionState {
     timestamp: u64,
     /// Track nesting depth to distinguish inner classes from top-level classes.
     class_depth: usize,
+    /// Receiver type text and position of the enclosing Scala 3
+    /// `extension (x: T)` clause, while its methods are visited.
+    extension_receiver: Option<(String, u32, u32)>,
     /// Track whether we are inside a trait (for abstract method detection).
     inside_trait: bool,
 }
@@ -51,6 +54,7 @@ impl ExtractionState {
             timestamp,
             class_depth: 0,
             inside_trait: false,
+            extension_receiver: None,
         }
     }
 
@@ -173,6 +177,7 @@ impl ScalaExtractor {
             "val_definition" | "val_declaration" => Self::visit_val(state, node),
             "var_definition" | "var_declaration" => Self::visit_var(state, node),
             "type_definition" => Self::visit_type_def(state, node),
+            "extension_definition" => Self::visit_extension(state, node),
             _ => {
                 // Recurse into children for any unhandled node types.
                 Self::visit_children(state, node);
@@ -330,6 +335,69 @@ impl ScalaExtractor {
     // -----------------------------------------------------------------------
 
     /// Extract a class definition. Detects case classes via modifiers.
+    /// A Scala 3 `extension (x: T) def …` clause: its methods extend `T`.
+    fn visit_extension(state: &mut ExtractionState, node: TsNode<'_>) {
+        let receiver = node
+            .child_by_field_name("parameters")
+            .and_then(|ps| {
+                let mut c = ps.walk();
+                let first = ps.named_children(&mut c).find(|p| p.kind() == "parameter");
+                first
+            })
+            .and_then(|p| p.child_by_field_name("type"))
+            .map(|t| {
+                (
+                    state.node_text(t),
+                    t.start_position().row as u32,
+                    t.start_position().column as u32,
+                )
+            });
+        let outer = std::mem::replace(&mut state.extension_receiver, receiver);
+        Self::visit_children(state, node);
+        state.extension_receiver = outer;
+    }
+
+    /// Links a method of an enclosing `extension` clause to its receiver.
+    fn push_extension_receiver(state: &mut ExtractionState, id: &str) {
+        let Some((text, line, column)) = state.extension_receiver.clone() else {
+            return;
+        };
+        let name = crate::extraction::ts_state::extended_type_name(&text);
+        if name.is_empty() {
+            return;
+        }
+        state.unresolved_refs.push(UnresolvedRef {
+            from_node_id: id.to_string(),
+            reference_name: name,
+            reference_kind: EdgeKind::Reopens,
+            line,
+            column,
+            file_path: state.file_path.clone(),
+        });
+    }
+
+    /// The receiver of a Scala 2 `implicit class Rich(val x: T)`: the type
+    /// of its first class parameter.
+    fn implicit_class_receiver(
+        state: &ExtractionState,
+        node: TsNode<'_>,
+    ) -> Option<(String, u32, u32)> {
+        if !Self::has_modifier_keyword(node, state, "implicit") {
+            return None;
+        }
+        let ps = node.child_by_field_name("class_parameters")?;
+        let mut c = ps.walk();
+        let first = ps
+            .named_children(&mut c)
+            .find(|p| p.kind() == "class_parameter")?;
+        let t = first.child_by_field_name("type")?;
+        Some((
+            state.node_text(t),
+            t.start_position().row as u32,
+            t.start_position().column as u32,
+        ))
+    }
+
     fn visit_class(state: &mut ExtractionState, node: TsNode<'_>) {
         let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
         let is_case = Self::has_modifier_keyword(node, state, "case");
@@ -398,12 +466,17 @@ impl ScalaExtractor {
         Self::extract_extends(state, node, &id);
         Self::extract_type_parameters(state, node, &id);
         Self::extract_class_params_as_fields(state, node, &id);
+        // The methods of an `implicit class Rich(val x: T)` extend `T`; the
+        // wrapper itself and its parameter stay members of `Rich`.
+        let implicit_receiver = Self::implicit_class_receiver(state, node);
 
         state.node_stack.push((name, id));
         state.class_depth += 1;
+        let outer = std::mem::replace(&mut state.extension_receiver, implicit_receiver);
         if let Some(body) = node.child_by_field_name("body") {
             Self::visit_children(state, body);
         }
+        state.extension_receiver = outer;
         state.class_depth -= 1;
         state.node_stack.pop();
     }
@@ -778,6 +851,7 @@ impl ScalaExtractor {
         }
 
         Self::extract_annotations(state, node, &id);
+        Self::push_extension_receiver(state, &id);
 
         // Extract call sites from the body.
         if let Some(body) = node.child_by_field_name("body") {
@@ -848,6 +922,7 @@ impl ScalaExtractor {
         }
 
         Self::extract_annotations(state, node, &id);
+        Self::push_extension_receiver(state, &id);
     }
 
     // -----------------------------------------------------------------------

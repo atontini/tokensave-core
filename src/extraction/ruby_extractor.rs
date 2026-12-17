@@ -264,7 +264,11 @@ impl RubyExtractor {
                 Self::visit_alias_method_directive(state, node, None);
                 Self::visit_module_function_directive(state, node);
                 Self::visit_define_method_directive(state, node);
+                // `refine Foo do … end`: its `def`s refine `Foo`.
+                let refined = Self::refinement_target(state, node);
+                let outer = std::mem::replace(&mut state.extension_receiver, refined);
                 Self::visit_expression_blocks(state, node);
+                state.extension_receiver = outer;
             }
             // Statement containers: they wrap statements without opening a new
             // definition scope, so the enclosing class/module stays the parent and
@@ -354,6 +358,17 @@ impl RubyExtractor {
             parent_id: None,
         };
         state.nodes.push(graph_node);
+        // A `def` inside `refine Foo do … end` refines `Foo`.
+        if let Some((target, line, column)) = state.extension_receiver.clone() {
+            state.unresolved_refs.push(UnresolvedRef {
+                from_node_id: id.clone(),
+                reference_name: target,
+                reference_kind: EdgeKind::Reopens,
+                line,
+                column,
+                file_path: state.file_path.clone(),
+            });
+        }
         match state.singleton_scope {
             SingletonScope::Enclosing => state.singleton_method_ids.push(id.clone()),
             SingletonScope::Foreign => state.foreign_singleton_method_ids.push(id.clone()),
@@ -1608,6 +1623,32 @@ impl RubyExtractor {
     /// `extend` (which adds singleton methods) and `include`/`prepend`
     /// (which add instance methods) all produce the same `Implements` edge
     /// kind — distinguishing them would need a new `EdgeKind` variant.
+    /// The constant a receiverless `refine Foo do … end` refines, with its
+    /// position, or `None` for any other call.
+    fn refinement_target(state: &ExtractionState, node: TsNode<'_>) -> Option<(String, u32, u32)> {
+        if node.child_by_field_name("receiver").is_some() {
+            return None;
+        }
+        let method = node.child_by_field_name("method")?;
+        if state.node_text(method) != "refine" {
+            return None;
+        }
+        let args = node.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let arg = args
+            .named_children(&mut cursor)
+            .find(|a| matches!(a.kind(), "constant" | "scope_resolution"))?;
+        let text = state.node_text(arg);
+        let name = text.rsplit("::").next().unwrap_or("").to_string();
+        (!name.is_empty()).then(|| {
+            (
+                name,
+                arg.start_position().row as u32,
+                arg.start_position().column as u32,
+            )
+        })
+    }
+
     fn visit_mixin_directive(state: &mut ExtractionState, node: TsNode<'_>) {
         if node.child_by_field_name("receiver").is_some() {
             return;

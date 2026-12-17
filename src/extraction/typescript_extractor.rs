@@ -192,10 +192,13 @@ impl TypeScriptExtractor {
             "enum_declaration" => Self::visit_enum(state, node),
             "type_alias_declaration" => Self::visit_type_alias(state, node),
             "import_statement" => Self::visit_import(state, node),
+            "ambient_declaration" => Self::visit_ambient_augmentation(state, node),
             "expression_statement" => {
                 // Namespace declarations appear as expression_statement > internal_module.
                 if let Some(internal) = find_child_by_kind(node, "internal_module") {
                     Self::visit_namespace(state, internal);
+                } else if Self::visit_prototype_assignment(state, node) {
+                    // `Foo.prototype.m = function () {}` defined a method of `Foo`.
                 } else if let Some(call) = find_child_by_kind(node, "call_expression") {
                     // Top-level describe()/it()/test() suites (#211).
                     if !Self::maybe_visit_test_call(state, call) {
@@ -216,6 +219,157 @@ impl TypeScriptExtractor {
                 // by the specific visit_* methods when needed.
             }
         }
+    }
+
+    /// `declare module './foo' { interface Foo { … } }` and
+    /// `declare global { interface Foo { … } }` augment an existing `Foo`
+    /// (module augmentation / declaration merging): each interface declared
+    /// there is extracted and linked to the type it merges into with a
+    /// `reopens` reference. The resolver never binds it to itself.
+    fn visit_ambient_augmentation(state: &mut ExtractionState, node: TsNode<'_>) {
+        let mut cursor = node.walk();
+        let blocks: Vec<TsNode<'_>> = node
+            .named_children(&mut cursor)
+            .filter_map(|child| match child.kind() {
+                "module" => child.child_by_field_name("body"),
+                "statement_block" => Some(child),
+                _ => None,
+            })
+            .collect();
+        for block in blocks {
+            let mut c = block.walk();
+            let statements: Vec<TsNode<'_>> = block.named_children(&mut c).collect();
+            for statement in statements {
+                let interface = if statement.kind() == "interface_declaration" {
+                    Some(statement)
+                } else if statement.kind() == "export_statement" {
+                    find_child_by_kind(statement, "interface_declaration")
+                } else {
+                    None
+                };
+                let Some(interface) = interface else {
+                    continue;
+                };
+                let index = state.nodes.len();
+                Self::visit_interface(state, interface);
+                let Some(merged) = state
+                    .nodes
+                    .get(index)
+                    .filter(|n| n.kind == NodeKind::Interface)
+                else {
+                    continue;
+                };
+                let r = UnresolvedRef {
+                    from_node_id: merged.id.clone(),
+                    reference_name: merged.name.clone(),
+                    reference_kind: EdgeKind::Reopens,
+                    line: merged.start_line,
+                    column: merged.start_column,
+                    file_path: state.file_path.clone(),
+                };
+                state.unresolved_refs.push(r);
+            }
+        }
+    }
+
+    /// `Foo.prototype.m = function () {}` (or an arrow function) at statement
+    /// level adds method `m` to `Foo`: extract it as a method linked to `Foo`
+    /// with a `reopens` reference. Returns whether the statement was one.
+    fn visit_prototype_assignment(state: &mut ExtractionState, statement: TsNode<'_>) -> bool {
+        let Some(assignment) = find_child_by_kind(statement, "assignment_expression") else {
+            return false;
+        };
+        let (Some(left), Some(value)) = (
+            assignment.child_by_field_name("left"),
+            assignment.child_by_field_name("right"),
+        ) else {
+            return false;
+        };
+        if !matches!(
+            value.kind(),
+            "function_expression" | "function" | "arrow_function"
+        ) || left.kind() != "member_expression"
+        {
+            return false;
+        }
+        let (Some(target), Some(method)) = (
+            left.child_by_field_name("object"),
+            left.child_by_field_name("property"),
+        ) else {
+            return false;
+        };
+        let Some(owner) = (target.kind() == "member_expression")
+            .then(|| {
+                let object = target.child_by_field_name("object")?;
+                let property = target.child_by_field_name("property")?;
+                (object.kind() == "identifier" && state.node_text(property) == "prototype")
+                    .then_some(object)
+            })
+            .flatten()
+        else {
+            return false;
+        };
+        let name = state.node_text(method);
+        let start_line = statement.start_position().row as u32;
+        let id = generate_node_id(&state.file_path, &NodeKind::Method, &name, start_line);
+        let metrics = count_complexity(value, &TYPESCRIPT_COMPLEXITY, &state.source);
+        let graph_node = Node {
+            id: id.clone(),
+            kind: NodeKind::Method,
+            name: name.clone(),
+            qualified_name: format!(
+                "{}::{}.{}",
+                state.qualified_prefix(),
+                state.node_text(owner),
+                name
+            ),
+            file_path: state.file_path.clone(),
+            start_line,
+            attrs_start_line: start_line,
+            end_line: statement.end_position().row as u32,
+            start_column: statement.start_position().column as u32,
+            end_column: statement.end_position().column as u32,
+            signature: Some(state.node_text(left)),
+            docstring: Self::extract_jsdoc(state, statement),
+            visibility: Visibility::Pub,
+            is_async: Self::has_child_kind(value, "async"),
+            branches: metrics.branches,
+            loops: metrics.loops,
+            returns: metrics.returns,
+            max_nesting: metrics.max_nesting,
+            unsafe_blocks: metrics.unsafe_blocks,
+            unchecked_calls: metrics.unchecked_calls,
+            assertions: metrics.assertions,
+            cognitive_complexity: metrics.cognitive_complexity,
+            distinct_operators: metrics.distinct_operators,
+            distinct_operands: metrics.distinct_operands,
+            total_operators: metrics.total_operators,
+            total_operands: metrics.total_operands,
+            updated_at: state.timestamp,
+            parent_id: None,
+        };
+        state.nodes.push(graph_node);
+        if let Some(parent_id) = state.parent_node_id() {
+            state.edges.push(Edge {
+                source: parent_id.to_string(),
+                target: id.clone(),
+                kind: EdgeKind::Contains,
+                line: Some(start_line),
+                resolved_by: None,
+            });
+        }
+        state.unresolved_refs.push(UnresolvedRef {
+            from_node_id: id.clone(),
+            reference_name: state.node_text(owner),
+            reference_kind: EdgeKind::Reopens,
+            line: owner.start_position().row as u32,
+            column: owner.start_position().column as u32,
+            file_path: state.file_path.clone(),
+        });
+        if let Some(body) = value.child_by_field_name("body") {
+            Self::extract_call_sites(state, body, &id);
+        }
+        true
     }
 
     /// Visit an `export_statement`. Sets `in_export` flag and recurses into the

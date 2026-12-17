@@ -6,7 +6,7 @@ use std::time::Instant;
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
 use crate::extraction::complexity::{count_complexity, ComplexityMetrics, DART_COMPLEXITY};
-use crate::extraction::ts_state::{find_child_by_kind, ExtractionState};
+use crate::extraction::ts_state::{extension_ref, find_child_by_kind, ExtractionState};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
@@ -638,6 +638,15 @@ impl DartExtractor {
                 line: Some(start_line),
                 resolved_by: None,
             });
+        }
+
+        // `extension FooExt on Foo` adds its members to `Foo`; the `on`
+        // type's first `class` child is its name (type arguments follow).
+        if let Some(on_type) = node.child_by_field_name("class") {
+            let text = state.node_text(on_type);
+            if let Some(r) = extension_ref(&id, &text, &[], on_type, &state.file_path) {
+                state.unresolved_refs.push(r);
+            }
         }
 
         // Visit extension body.

@@ -214,7 +214,26 @@ impl AbapExtractor {
                 Self::visit_class(state, node);
             }
             "class_implementation" => {
+                // `push_named` records the `Impl` node before its members.
+                let impl_index = state.nodes.len();
                 Self::visit_scope(state, node, NodeKind::Impl, Visibility::Pub);
+                // `CLASS c IMPLEMENTATION` adds the method bodies of the class
+                // declared by `CLASS c DEFINITION`: link it to that class.
+                if let Some(implementation) = state
+                    .nodes
+                    .get(impl_index)
+                    .filter(|n| n.kind == NodeKind::Impl)
+                {
+                    let r = UnresolvedRef {
+                        from_node_id: implementation.id.clone(),
+                        reference_name: implementation.name.clone(),
+                        reference_kind: EdgeKind::Reopens,
+                        line: implementation.start_line,
+                        column: implementation.start_column,
+                        file_path: state.file_path.clone(),
+                    };
+                    state.unresolved_refs.push(r);
+                }
             }
             "interface_declaration" => {
                 // In an error-recovered declaration the name field can point

@@ -276,7 +276,12 @@ impl SystemVerilogExtractor {
         body_kind: &str,
     ) -> Option<()> {
         let body = find_child_by_kind(node, body_kind)?;
-        let name = Self::first_identifier(state, body)?;
+        // The `name` field, not the first identifier: in an out-of-class
+        // body (`function void Foo::own();`) the first one is the class.
+        let name = match body.child_by_field_name("name") {
+            Some(n) => state.node_text(n),
+            None => Self::first_identifier(state, body)?,
+        };
         let start_line = node.start_position().row as u32;
         // A subroutine inside a class is a method; at package or module scope it
         // is an ordinary function, which is what `dead_code` and `callers` expect.
@@ -299,6 +304,21 @@ impl SystemVerilogExtractor {
             state,
         ));
         Self::contain(state, &id, start_line);
+
+        // The body of an `extern` method, written outside its class
+        // (`function void Foo::own();`), is a member of `Foo`.
+        if let Some(scope) = find_child_by_kind(body, "class_scope") {
+            if let Some(owner) = Self::first_identifier(state, scope) {
+                state.unresolved_refs.push(UnresolvedRef {
+                    from_node_id: id.clone(),
+                    reference_name: owner,
+                    reference_kind: EdgeKind::Reopens,
+                    line: scope.start_position().row as u32,
+                    column: scope.start_position().column as u32,
+                    file_path: state.file_path.clone(),
+                });
+            }
+        }
 
         state.node_stack.push((name, id));
         Self::visit_children(state, node);

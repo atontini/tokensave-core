@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
 use crate::extraction::complexity::{count_complexity, CPP_COMPLEXITY};
-use crate::extraction::ts_state::{find_child_by_kind, has_child_kind};
+use crate::extraction::ts_state::{extension_ref, find_child_by_kind, has_child_kind};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
@@ -293,6 +293,17 @@ impl CppExtractor {
         };
         state.nodes.push(graph_node);
 
+        // An out-of-line definition (`void Foo::own() {}`) belongs to `Foo`:
+        // link it there, so callers and impact reach the class. The
+        // god-class count does not double it with the in-class declaration.
+        if !in_class {
+            if let Some((owner, at)) = Self::out_of_line_owner(state, node) {
+                if let Some(r) = extension_ref(&id, &owner, &[], at, &state.file_path) {
+                    state.unresolved_refs.push(r);
+                }
+            }
+        }
+
         // Contains edge from parent.
         if let Some(parent_id) = state.parent_node_id() {
             state.edges.push(Edge {
@@ -467,6 +478,41 @@ impl CppExtractor {
             return format!("~{class_name}");
         }
         "~<unknown>".to_string()
+    }
+
+    /// The scope of an out-of-line member definition (`Foo` in
+    /// `void Foo::own()`, `Outer::Inner` in `Outer::Inner::run()`) and the
+    /// node to report it at, or `None` for an unqualified function.
+    fn out_of_line_owner<'a>(
+        state: &ExtractionState,
+        node: TsNode<'a>,
+    ) -> Option<(String, TsNode<'a>)> {
+        let declarator = Self::find_descendant_by_kind(node, "function_declarator")?;
+        let qualified = declarator
+            .child_by_field_name("declarator")
+            .filter(|d| d.kind() == "qualified_identifier")?;
+        let text = state.node_text(qualified);
+        let (owner, _) = text.rsplit_once("::")?;
+        // Drop template arguments, then keep the last token: error recovery
+        // around CUDA qualifiers can fold the return type into the scope
+        // (`__device__ void Foo::own()` parses `void Foo` as the scope).
+        let mut depth = 0usize;
+        let cleaned: String = owner
+            .chars()
+            .filter(|c| match c {
+                '<' => {
+                    depth += 1;
+                    false
+                }
+                '>' => {
+                    depth = depth.saturating_sub(1);
+                    false
+                }
+                _ => depth == 0,
+            })
+            .collect();
+        let owner = cleaned.split_whitespace().last()?;
+        (!owner.is_empty()).then(|| (owner.to_string(), qualified))
     }
 
     /// Extract the function name from a `function_definition` or declaration node.

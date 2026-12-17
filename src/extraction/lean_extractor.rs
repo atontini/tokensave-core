@@ -14,7 +14,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
 use crate::types::{
-    generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, Visibility,
+    generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
 
 pub struct LeanExtractor;
@@ -29,6 +29,7 @@ struct ExtractionState {
     /// `(qualified_prefix, parent_id)` — top is the active scope. The file
     /// frame is the last resort and is never popped.
     scope_stack: Vec<(String, String)>,
+    unresolved_refs: Vec<UnresolvedRef>,
 }
 
 impl ExtractionState {
@@ -46,6 +47,7 @@ impl ExtractionState {
             file_node_id,
             timestamp,
             scope_stack: Vec::new(),
+            unresolved_refs: Vec::new(),
         }
     }
 
@@ -103,7 +105,7 @@ impl LeanExtractor {
         ExtractionResult {
             nodes: state.nodes,
             edges: state.edges,
-            unresolved_refs: Vec::new(),
+            unresolved_refs: state.unresolved_refs,
             errors: Vec::new(),
             duration_ms: start.elapsed().as_millis() as u64,
         }
@@ -133,7 +135,11 @@ impl LeanExtractor {
             "module" | "declaration" => Self::visit_children(state, node),
             "namespace" | "section" => Self::visit_namespace(state, node),
             "import" => Self::visit_import(state, node),
-            "def" | "abbrev" | "theorem" => {
+            "def" | "abbrev" => {
+                let id = Self::emit_named(state, node, NodeKind::Function);
+                Self::push_dot_owner(state, node, &id);
+            }
+            "theorem" => {
                 Self::emit_named(state, node, NodeKind::Function);
             }
             // Anonymous `instance` blocks (`instance : Add Nat where ...`)
@@ -254,6 +260,42 @@ impl LeanExtractor {
     /// Emits a named declaration (def/theorem/structure/...). Returns the
     /// new node id so callers (namespace/section) can use it as the parent
     /// for nested content.
+    /// `def Foo.bar` (or `def bar` inside `namespace Foo`) is reachable as
+    /// `x.bar` on a value of structure or inductive `Foo` (generalized field
+    /// notation): link it to `Foo` with a `reopens` reference. The resolver
+    /// binds it only when `Foo` is a declared type, never a plain namespace.
+    fn push_dot_owner(state: &mut ExtractionState, node: TsNode<'_>, id: &str) {
+        let Some(name_node) = node.child_by_field_name("name") else {
+            return;
+        };
+        let name = state.node_text(name_node);
+        let owner = match name.rsplit_once('.') {
+            Some((prefix, _)) => prefix.rsplit('.').next().unwrap_or("").to_string(),
+            None => match state.scope_stack.len() {
+                // The file frame is not a namespace.
+                0 | 1 => return,
+                _ => state
+                    .scope_stack
+                    .last()
+                    .and_then(|(qn, _)| qn.rsplit("::").next())
+                    .and_then(|ns| ns.rsplit('.').next())
+                    .unwrap_or("")
+                    .to_string(),
+            },
+        };
+        if owner.is_empty() {
+            return;
+        }
+        state.unresolved_refs.push(UnresolvedRef {
+            from_node_id: id.to_string(),
+            reference_name: owner,
+            reference_kind: EdgeKind::Reopens,
+            line: name_node.start_position().row as u32,
+            column: name_node.start_position().column as u32,
+            file_path: state.file_path.clone(),
+        });
+    }
+
     fn emit_named(state: &mut ExtractionState, node: TsNode<'_>, kind: NodeKind) -> String {
         let name = match node.child_by_field_name("name") {
             Some(n) => state.node_text(n),

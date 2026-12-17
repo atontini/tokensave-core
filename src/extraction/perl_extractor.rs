@@ -116,9 +116,15 @@ impl PerlExtractor {
     ///
     /// If `class_depth` > 0, this is a method inside a package; otherwise it is a top-level function.
     fn visit_function(state: &mut ExtractionState, node: TsNode<'_>) {
-        let name = node
-            .child_by_field_name("name")
-            .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+        // `sub Foo::Bar::name { … }` defines `name` in package `Foo::Bar`;
+        // the grammar keeps only `Foo` as the name, so the header is read.
+        let qualified = Self::qualified_sub_name(state, node);
+        let name = match &qualified {
+            Some((_, sub)) => sub.clone(),
+            None => node
+                .child_by_field_name("name")
+                .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n)),
+        };
 
         let kind = if state.class_depth > 0 {
             NodeKind::Method
@@ -179,10 +185,41 @@ impl PerlExtractor {
             });
         }
 
+        // A fully qualified sub adds a member to its package.
+        if let Some((package, _)) = qualified {
+            state.unresolved_refs.push(UnresolvedRef {
+                from_node_id: id.clone(),
+                reference_name: package,
+                reference_kind: EdgeKind::Reopens,
+                line: start_line,
+                column: start_column,
+                file_path: state.file_path.clone(),
+            });
+        }
+
         // Extract call sites from the function body.
         if let Some(body) = node.child_by_field_name("body") {
             Self::extract_call_sites(state, body, &id);
         }
+    }
+
+    /// `(package, name)` of a `sub Pkg::Name::sub { … }` header, read from
+    /// the text before the body; `None` for an unqualified sub.
+    fn qualified_sub_name(state: &ExtractionState, node: TsNode<'_>) -> Option<(String, String)> {
+        let body_start = node
+            .child_by_field_name("body")
+            .map_or(node.end_byte(), |b| b.start_byte());
+        let header = state.source.get(node.start_byte()..body_start)?;
+        let header = std::str::from_utf8(header).ok()?;
+        let after_sub = header.trim_start().strip_prefix("sub")?;
+        let full: String = after_sub
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':' || *c == '\'')
+            .collect();
+        let full = full.replace('\'', "::");
+        let (package, sub) = full.rsplit_once("::")?;
+        (!package.is_empty() && !sub.is_empty()).then(|| (package.to_string(), sub.to_string()))
     }
 
     /// Extract a package declaration and track it as a Module.
