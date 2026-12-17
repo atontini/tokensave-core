@@ -11,7 +11,7 @@ use crate::extraction::swift_constants::{
     MAX_DECL_SIGNATURE_CHARS, SWIFT_CALLBACK_ARG_LABELS, SWIFT_HIGHER_ORDER_CALLEES,
     SWIFT_LITERAL_IDENTIFIERS, SWIFT_TRAILING_CLOSURE_LABEL,
 };
-use crate::extraction::ts_state::{find_child_by_kind, ExtractionState};
+use crate::extraction::ts_state::{extended_type_name, find_child_by_kind, ExtractionState};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
@@ -760,6 +760,23 @@ impl SwiftExtractor {
                 line: Some(start_line),
                 resolved_by: None,
             });
+        }
+
+        // Link the extension to the type it adds to, as Rust `impl` blocks do,
+        // so the members declared here count towards that type (god-class
+        // metrics) instead of an isolated `extension` node.
+        if let Some(name_node) = node.child_by_field_name("name") {
+            let extended = extended_type_name(&state.node_text(name_node));
+            if !extended.is_empty() {
+                state.unresolved_refs.push(UnresolvedRef {
+                    from_node_id: id.clone(),
+                    reference_name: extended,
+                    reference_kind: EdgeKind::Reopens,
+                    line: name_node.start_position().row as u32,
+                    column: name_node.start_position().column as u32,
+                    file_path: state.file_path.clone(),
+                });
+            }
         }
 
         // Extract protocol conformances added by the extension (extension Foo: Bar).

@@ -3671,6 +3671,22 @@ fn kind_compatible(uref: &UnresolvedRef, target_kind: &NodeKind) -> bool {
             target_kind,
             NodeKind::Struct | NodeKind::Enum | NodeKind::Union
         ),
+        // A Swift `extension` adds to a class, struct, enum or protocol; a C#
+        // extension method (`this T x`) adds to a class, struct, record,
+        // interface or enum. A same-named method or property is never the
+        // receiver.
+        EdgeKind::Reopens if is_swift(&uref.file_path) => matches!(
+            target_kind,
+            NodeKind::Class | NodeKind::Struct | NodeKind::Enum | NodeKind::Interface
+        ),
+        EdgeKind::Reopens if lang_from_path(&uref.file_path) == "csharp" => matches!(
+            target_kind,
+            NodeKind::Class
+                | NodeKind::Struct
+                | NodeKind::Record
+                | NodeKind::Interface
+                | NodeKind::Enum
+        ),
         EdgeKind::Implements | EdgeKind::Extends | EdgeKind::DerivesMacro => {
             matches!(
                 target_kind,

@@ -7,7 +7,7 @@ use std::time::Instant;
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
 use crate::extraction::complexity::{count_complexity, CSHARP_COMPLEXITY};
-use crate::extraction::ts_state::{strip_type_arguments, ExtractionState};
+use crate::extraction::ts_state::{extended_type_name, strip_type_arguments, ExtractionState};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
@@ -981,6 +981,11 @@ impl CSharpExtractor {
             });
         }
 
+        // An extension method (`static R M(this T x, ...)`) becomes part of
+        // `T` once compiled: link it to `T` so god-class metrics and type
+        // navigation see it as a member of `T`, not only of its static class.
+        Self::extract_extension_receiver(state, node, &id);
+
         // Extract attributes on this method and its parameters.
         Self::extract_attributes_from_declaration(state, node, &id);
         Self::extract_parameter_attributes(state, node, &id);
@@ -1881,6 +1886,58 @@ impl CSharpExtractor {
             }
         }
         None
+    }
+
+    /// Records a `reopens` reference from an extension method to the type of
+    /// its `this` parameter. Only a static method's first parameter can carry
+    /// `this`; a receiver that is one of the method's own type parameters
+    /// (`static void M<T>(this T x)`) names no declared type and is skipped.
+    fn extract_extension_receiver(state: &mut ExtractionState, node: TsNode<'_>, method_id: &str) {
+        if !Self::has_modifier(node, state, "static") {
+            return;
+        }
+        let Some(params) = Self::find_parameter_list(node) else {
+            return;
+        };
+        let mut cursor = params.walk();
+        let Some(first) = params
+            .named_children(&mut cursor)
+            .find(|p| p.kind() == "parameter")
+        else {
+            return;
+        };
+        let mut mods = first.walk();
+        let is_receiver = first
+            .children(&mut mods)
+            .any(|c| c.kind() == "modifier" && state.node_text(c) == "this");
+        if !is_receiver {
+            return;
+        }
+        let Some(type_node) = first.child_by_field_name("type") else {
+            return;
+        };
+        let receiver = extended_type_name(&state.node_text(type_node));
+        if receiver.is_empty() {
+            return;
+        }
+        if let Some(type_params) = node.child_by_field_name("type_parameters") {
+            let mut tp = type_params.walk();
+            let is_type_param = type_params
+                .named_children(&mut tp)
+                .filter_map(|p| Self::extract_name(state, p).or_else(|| Some(state.node_text(p))))
+                .any(|p| p == receiver);
+            if is_type_param {
+                return;
+            }
+        }
+        state.unresolved_refs.push(UnresolvedRef {
+            from_node_id: method_id.to_string(),
+            reference_name: receiver,
+            reference_kind: EdgeKind::Reopens,
+            line: type_node.start_position().row as u32,
+            column: type_node.start_position().column as u32,
+            file_path: state.file_path.clone(),
+        });
     }
 
     /// Extract attributes attached to parameters of a method/constructor declaration.

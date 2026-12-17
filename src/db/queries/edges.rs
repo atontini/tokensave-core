@@ -44,8 +44,9 @@ impl Database {
     /// class, struct, interface or record (#1310).
     /// Keep declaration nodes separate so their source locations and members survive.
     /// Recomputing the full relation after each Ruby or C# change also repairs links after deletions and moves.
-    /// Rust `impl` blocks also link to their type with `reopens` edges, but the
-    /// extractor records those as references, so they are kept here.
+    /// Rust `impl` blocks, Swift `extension` declarations and C# extension
+    /// methods also link to their type with `reopens` edges, but the
+    /// extractors record those as references, so they are kept here.
     pub async fn rebuild_reopenings(&self) -> Result<()> {
         let _write_guard = self.lock_writes().await;
         let tx_span = super::super::profiled::transaction_span();
@@ -62,7 +63,7 @@ impl Database {
             self.conn()
                 .execute(
                     "DELETE FROM edges WHERE kind = 'reopens'
-                       AND source NOT IN (SELECT id FROM nodes WHERE kind = 'impl')",
+                       AND source NOT IN (SELECT id FROM nodes WHERE kind IN ('impl', 'extension', 'method', 'function'))",
                     (),
                 )
                 .await?;
@@ -1696,19 +1697,44 @@ impl Database {
         };
 
         // After v9, containment is `nodes.parent_id`, not Contains edges.
-        // Join each candidate container directly to its children via parent_id.
+        // A type's members are its own children plus what `reopens` edges
+        // attach to it: the children of a Swift `extension`, a Rust `impl`, a
+        // C# `partial` part or a Ruby reopening, and C# extension methods
+        // themselves (the edge source is the method). A declaration that
+        // reopens another is reported through its canonical type only.
+        let candidate = format!(
+            "n.kind IN ({kind_placeholders})
+               {path_filter}
+               AND NOT EXISTS (SELECT 1 FROM edges r WHERE r.source = n.id AND r.kind = 'reopens')"
+        );
         let sql = format!(
             "SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path,
                     n.start_line, n.end_line, n.start_column, n.end_column,
                     n.docstring, n.signature, n.visibility, n.is_async, n.branches, n.loops, n.returns, n.max_nesting, n.unsafe_blocks, n.unchecked_calls, n.assertions, n.updated_at, n.attrs_start_line, n.parent_id, n.cognitive_complexity, n.distinct_operators, n.distinct_operands, n.total_operators, n.total_operands,
                     SUM(CASE WHEN c.kind IN ('method', 'singleton_method', 'abstract_method', 'constructor') THEN 1 ELSE 0 END) AS methods,
-                    SUM(CASE WHEN c.kind IN ('field', 'val', 'var') THEN 1 ELSE 0 END) AS fields,
+                    SUM(CASE WHEN c.kind IN ('field', 'val', 'var', 'property', 'csharp_property') THEN 1 ELSE 0 END) AS fields,
                     COUNT(*) AS total
-             FROM nodes n
-             JOIN nodes c ON c.parent_id = n.id
-             WHERE n.kind IN ({kind_placeholders})
-               AND c.kind NOT IN ('annotation_usage', 'decorator', 'use')
-               {path_filter}
+             FROM (
+                 SELECT n.id AS owner_id, c.kind AS kind
+                 FROM nodes n
+                 JOIN nodes c ON c.parent_id = n.id
+                 WHERE {candidate}
+                 UNION ALL
+                 SELECT n.id, c.kind
+                 FROM nodes n
+                 JOIN edges e ON e.target = n.id AND e.kind = 'reopens'
+                 JOIN nodes p ON p.id = e.source AND p.kind NOT IN ('method', 'function')
+                 JOIN nodes c ON c.parent_id = p.id
+                 WHERE {candidate}
+                 UNION ALL
+                 SELECT n.id, s.kind
+                 FROM nodes n
+                 JOIN edges e ON e.target = n.id AND e.kind = 'reopens'
+                 JOIN nodes s ON s.id = e.source AND s.kind IN ('method', 'function')
+                 WHERE {candidate}
+             ) c
+             JOIN nodes n ON n.id = c.owner_id
+             WHERE c.kind NOT IN ('annotation_usage', 'decorator', 'use')
              GROUP BY n.id
              {having_clause}
              ORDER BY total DESC

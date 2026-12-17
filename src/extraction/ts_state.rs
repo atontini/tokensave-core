@@ -234,6 +234,22 @@ pub(crate) fn strip_type_arguments(name: &str) -> String {
     out
 }
 
+/// The simple name of the type an extension adds to: a Swift `extension`
+/// target or the `this` parameter type of a C# extension method. Type
+/// arguments, nullable / optional markers, array brackets and the
+/// namespace or outer-type qualification are dropped, so
+/// `global::App.Models.Offer?` and `Outer.Inner<T>` become `Offer` and
+/// `Inner`. Returns an empty string when nothing nameable remains.
+pub(crate) fn extended_type_name(text: &str) -> String {
+    let bare = strip_type_arguments(text);
+    let bare = bare.trim_end_matches(['?', '!', '[', ']', '*']);
+    bare.rsplit(['.', ':'])
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('@')
+        .to_string()
+}
+
 /// Find the first direct child of a node with a given kind.
 pub(crate) fn find_child_by_kind<'a>(node: TsNode<'a>, kind: &str) -> Option<TsNode<'a>> {
     let mut cursor = node.walk();
