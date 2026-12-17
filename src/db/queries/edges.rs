@@ -2,23 +2,22 @@
 use super::*;
 use crate::profile::DbOp;
 
-/// Deletes the resolver-written edges matching any key of a JSON array of
-/// `[source, line, kind, simple target name]` keys. `CROSS JOIN` fixes the
-/// lookup order: key, target name (`idx_nodes_name`), then matching edge
-/// (`idx_edges_unique`). This keeps each probe selective without `ANALYZE`
-/// statistics, even for callers with many outgoing edges. The line predicate
-/// matches the index expression. Its -1 sentinel cannot match a reference's
-/// unsigned line number.
+/// Deletes resolver-written edges for the JSON array of
+/// [source, line, kind, simple target name] keys. Probe
+/// idx_edges_source_kind_line first, then check each candidate's target name
+/// through the node primary key. This bounds the lookup to the call site
+/// even for popular names and high fan-out callers. Unary + keeps the
+/// name predicate out of index selection. JSON supplies the name as text.
 const DELETE_RESOLVED_EDGES_FOR_KEYS_SQL: &str = "DELETE FROM edges WHERE id IN (
     SELECT e.id
     FROM json_each(?1) AS k
-    CROSS JOIN nodes AS n
-      ON n.name = json_extract(k.value, '$[3]')
     CROSS JOIN edges AS e
       ON e.source = json_extract(k.value, '$[0]')
-     AND e.target = n.id
      AND e.kind = json_extract(k.value, '$[2]')
-     AND COALESCE(e.line, -1) = json_extract(k.value, '$[1]')
+     AND e.line = json_extract(k.value, '$[1]')
+    CROSS JOIN nodes AS n
+      ON n.id = e.target
+     AND +n.name = json_extract(k.value, '$[3]')
     WHERE e.resolved_by IS NOT NULL
 )";
 
@@ -2080,7 +2079,9 @@ impl Database {
     /// free of a `BEGIN` that could collide with another writer's
     /// transaction on the shared connection (#563), stay open when the
     /// future is dropped, or outlive a failed `COMMIT`. The write lock still
-    /// keeps the statement out of the locked write transactions.
+    /// keeps the statement out of the locked write transactions. If another
+    /// writer already has an unlocked transaction on the shared connection,
+    /// the DELETE participates in it and takes effect on its commit.
     pub async fn delete_resolved_edges_for_refs(&self, refs: &[UnresolvedRef]) -> Result<()> {
         self.delete_resolved_edges_for_refs_counted(refs)
             .await
@@ -2088,30 +2089,34 @@ impl Database {
     }
 
     /// [`Self::delete_resolved_edges_for_refs`], returning the number of
-    /// edges deleted, for the resolution profile (#77).
+    /// distinct keys and edges deleted for the resolution profile (#77).
     pub(crate) async fn delete_resolved_edges_for_refs_counted(
         &self,
         refs: &[UnresolvedRef],
-    ) -> Result<u64> {
+    ) -> Result<(u64, u64)> {
         let keys = invalidation_keys(refs);
         if keys.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let json = serde_json::to_string(&keys).map_err(|e| TokenSaveError::Database {
             message: format!("failed to serialize edge invalidation keys: {e}"),
             operation: "delete_resolved_edges_for_refs".to_string(),
         })?;
+        let key_count = keys.len() as u64;
+        drop(keys);
         let _write_guard = self.lock_writes().await;
-        self.profiled_execute(
-            DbOp::DeleteResolvedEdgesForRefs,
-            DELETE_RESOLVED_EDGES_FOR_KEYS_SQL,
-            params![json],
-        )
-        .await
-        .map_err(|e| TokenSaveError::Database {
-            message: format!("failed to delete resolved edges: {e}"),
-            operation: "delete_resolved_edges_for_refs".to_string(),
-        })
+        let deleted = self
+            .profiled_execute(
+                DbOp::DeleteResolvedEdgesForRefs,
+                DELETE_RESOLVED_EDGES_FOR_KEYS_SQL,
+                params![json],
+            )
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to delete resolved edges: {e}"),
+                operation: "delete_resolved_edges_for_refs".to_string(),
+            })?;
+        Ok((key_count, deleted))
     }
 
     /// Deletes the `calls` edges that call sites may have produced, each site
@@ -2158,7 +2163,6 @@ impl Database {
 #[allow(clippy::unwrap_used)]
 mod invalidation_tests {
     use super::*;
-    use crate::profile::{self, Mode};
 
     async fn temp_db() -> (tempfile::TempDir, Database) {
         let dir = tempfile::tempdir().unwrap();
@@ -2339,48 +2343,99 @@ mod invalidation_tests {
     }
 
     #[tokio::test]
-    async fn high_fanout_invalidation_uses_selective_probes_without_statistics() {
-        let (_dir, db) = temp_db().await;
-        node(&db, "c", "caller").await;
-        let exact = Some(ResolvedBy::ExactMatch.code());
-        let mut refs = Vec::new();
-        for line in 1..=5_000 {
-            let target = format!("target_{line}");
-            node(&db, &target, &target).await;
-            edge(&db, "c", &target, "calls", line, exact).await;
-            refs.push(reference("c", &target, EdgeKind::Calls, line, 0));
-        }
+    async fn high_fanout_invalidation_probes_source_kind_and_line() {
+        for popular_names in [false, true] {
+            let (_dir, db) = temp_db().await;
+            node(&db, "c", "caller").await;
+            let exact = Some(ResolvedBy::ExactMatch.code());
+            let mut refs = Vec::new();
+            for line in 1..=1_000 {
+                let target = format!("target_{line}");
+                let name = if popular_names { "run" } else { &target };
+                node(&db, &target, name).await;
+                edge(&db, "c", &target, "calls", line, exact).await;
+                refs.push(reference("c", name, EdgeKind::Calls, line, 0));
+            }
 
-        let json = serde_json::to_string(&invalidation_keys(&refs)).unwrap();
-        let mut rows = db
-            .conn()
-            .query(
-                &format!("EXPLAIN QUERY PLAN {DELETE_RESOLVED_EDGES_FOR_KEYS_SQL}"),
-                params![json],
+            for analyzed in [false, true] {
+                if analyzed {
+                    db.conn().execute("ANALYZE", ()).await.unwrap();
+                }
+                let json = serde_json::to_string(&invalidation_keys(&refs)).unwrap();
+                let mut rows = db
+                    .conn()
+                    .query(
+                        &format!("EXPLAIN QUERY PLAN {DELETE_RESOLVED_EDGES_FOR_KEYS_SQL}"),
+                        params![json],
+                    )
+                    .await
+                    .unwrap();
+                let mut plan = Vec::new();
+                while let Some(row) = rows.next().await.unwrap() {
+                    plan.push(row.get::<String>(3).unwrap());
+                }
+                assert!(
+                    plan.iter().any(|step| step
+                        .contains("idx_edges_source_kind_line (source=? AND kind=? AND line=?)")),
+                    "{plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .any(|step| step.contains("sqlite_autoindex_nodes_1 (id=?)")),
+                    "{plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .all(|step| !["SCAN edges", "SCAN nodes", "SCAN e ", "SCAN n "]
+                            .iter()
+                            .any(|scan| step.starts_with(scan))
+                            && step != "SCAN e"
+                            && step != "SCAN n"),
+                    "{plan:?}"
+                );
+            }
+
+            let counts = db
+                .delete_resolved_edges_for_refs_counted(&refs)
+                .await
+                .unwrap();
+            assert_eq!(counts, (refs.len() as u64, refs.len() as u64));
+            assert!(edges(&db).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn edge_site_index_is_migrated_and_restored_after_bulk_load() {
+        let (_dir, db) = fixture().await;
+        let before = edges(&db).await;
+        assert!(!db.needs_bulk_load_finalization().await.unwrap());
+
+        db.conn()
+            .execute_batch(
+                "DROP INDEX idx_edges_source_kind_line;
+             CREATE INDEX idx_edges_source_kind ON edges(source, kind);
+             PRAGMA user_version = 19;",
             )
             .await
             .unwrap();
-        let mut plan = Vec::new();
-        while let Some(row) = rows.next().await.unwrap() {
-            plan.push(row.get::<String>(3).unwrap());
-        }
-        assert!(
-            plan.iter()
-                .any(|step| step.contains("idx_nodes_name (name=?)")),
-            "{plan:?}"
-        );
-        assert!(
-            plan.iter().any(|step| step
-                .contains("idx_edges_unique (source=? AND target=? AND kind=? AND <expr>=?)")),
-            "{plan:?}"
-        );
+        assert!(crate::db::migrations::migrate(db.conn()).await.unwrap());
+        assert!(!db.needs_bulk_load_finalization().await.unwrap());
+        let installed = "SELECT name FROM pragma_index_list('edges')
+                         WHERE name IN ('idx_edges_source_kind', 'idx_edges_source_kind_line')";
+        let assert_site_index = async || {
+            let mut rows = db.conn().query(installed, ()).await.unwrap();
+            let index: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
+            assert_eq!(index, "idx_edges_source_kind_line");
+            assert!(rows.next().await.unwrap().is_none());
+        };
+        assert_site_index().await;
 
-        let deleted = db
-            .delete_resolved_edges_for_refs_counted(&refs)
-            .await
-            .unwrap();
-        assert_eq!(deleted, refs.len() as u64);
-        assert!(edges(&db).await.is_empty());
+        db.begin_bulk_load().await.unwrap();
+        assert!(db.needs_bulk_load_finalization().await.unwrap());
+        db.end_bulk_load().await.unwrap();
+        assert!(!db.needs_bulk_load_finalization().await.unwrap());
+        assert_site_index().await;
+        assert_eq!(edges(&db).await, before);
     }
 
     /// Matches the per-reference DELETE this replaced, over a batch of keys
@@ -2416,21 +2471,8 @@ mod invalidation_tests {
             !(resolved && keyed)
         });
 
-        let _guard = profile::TEST_MODE_LOCK.lock().await;
-        profile::set_mode(Mode::Light);
-        let recorder = profile::recorder().unwrap();
-        let _ = recorder.drain();
         db.delete_resolved_edges_for_refs(&refs).await.unwrap();
-        let snap = recorder.drain();
-        profile::set_mode(Mode::Off);
-
         assert_eq!(edges(&db).await, expected);
-        let series = snap
-            .get(DbOp::DeleteResolvedEdgesForRefs.name())
-            .cloned()
-            .unwrap_or_default();
-        // Other tests may record concurrently under the same op.
-        assert!(series.count >= 1);
     }
 
     /// A failure on a later key restores the edges the same statement had

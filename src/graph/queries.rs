@@ -250,7 +250,7 @@ impl<'a> GraphQueryManager<'a> {
         //      AND source IN (SELECT value FROM json_each(?)))`.
         //      The subquery is uncorrelated, so SQLite plans it as a
         //      `LIST SUBQUERY`: it walks the JSON array once, probes
-        //      `idx_edges_source_kind` per marker, and builds a transient
+        //      `idx_edges_source_kind_line` per marker, and builds a transient
         //      in-memory index of the targets that each candidate probes.
         //      That is the same shape as the old two-temp-table form,
         //      without writing anything: selected graphs are opened with

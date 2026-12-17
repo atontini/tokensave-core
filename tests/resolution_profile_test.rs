@@ -8,8 +8,10 @@ use std::path::Path;
 use std::process::Command;
 
 use tokensave_core::cpu::CpuUsage;
-use tokensave_core::profile::{self, Mode, ResolvePhase, SeriesSnapshot, Snapshot};
+use tokensave_core::db::Database;
+use tokensave_core::profile::{self, DbOp, Mode, ResolvePhase, SeriesSnapshot, Snapshot};
 use tokensave_core::tokensave::TokenSave;
+use tokensave_core::types::{EdgeKind, UnresolvedRef};
 
 fn git(root: &Path, args: &[&str]) {
     let output = Command::new("git")
@@ -67,7 +69,16 @@ async fn edge_rows(ts: &TokenSave) -> Vec<String> {
         .await
         .expect("read edges")
         .iter()
-        .map(|e| format!("{} {} {} {:?}", e.source, e.target, e.kind.as_str(), e.line))
+        .map(|e| {
+            format!(
+                "{} {} {} {:?} {:?}",
+                e.source,
+                e.target,
+                e.kind.as_str(),
+                e.line,
+                e.resolved_by
+            )
+        })
         .collect();
     rows.sort_unstable();
     rows
@@ -98,6 +109,40 @@ async fn resolution_phases_are_recorded_per_run_kind_without_changing_the_graph(
 
     profile::set_mode(Mode::Light);
     let _ = drain();
+
+    // This test owns the process-wide recorder, so no other index operation
+    // can contribute to the exact statement counts.
+    let db_dir = tempfile::tempdir().expect("database dir");
+    let (db, _) = Database::initialize(&db_dir.path().join("graph.db"))
+        .await
+        .expect("db");
+    let op = DbOp::DeleteResolvedEdgesForRefs.name();
+    db.delete_resolved_edges_for_refs(&[])
+        .await
+        .expect("empty invalidation");
+    assert!(!drain().contains_key(op));
+    let refs = [
+        UnresolvedRef {
+            from_node_id: "caller".to_string(),
+            reference_name: "a::run".to_string(),
+            reference_kind: EdgeKind::Calls,
+            line: 1,
+            column: 0,
+            file_path: "caller.ts".to_string(),
+        },
+        UnresolvedRef {
+            from_node_id: "caller".to_string(),
+            reference_name: "b::stop".to_string(),
+            reference_kind: EdgeKind::Calls,
+            line: 1,
+            column: 1,
+            file_path: "caller.ts".to_string(),
+        },
+    ];
+    db.delete_resolved_edges_for_refs(&refs)
+        .await
+        .expect("nonempty invalidation");
+    assert_eq!(drain().get(op).expect("one invalidation").count, 1);
 
     // Full index: in-memory pass, no paging, no node load.
     let ts = index(root).await;
@@ -161,6 +206,21 @@ async fn resolution_phases_are_recorded_per_run_kind_without_changing_the_graph(
     ] {
         assert!(series(&snap, phase).count >= 1, "{}", phase.name());
     }
+
+    // Alter a provider without touching its caller. The incremental graph
+    // must lose the removed target and resolve the remaining stable call
+    // sites to exactly the same edges as a clean index.
+    let provider = "export class A { area() { return 1; } }\n";
+    fs::write(root.join("a.ts"), provider).expect("remove helper");
+    ts.sync().await.expect("incremental provider sync");
+    let _ = drain();
+    let clean = tempfile::tempdir().expect("clean index");
+    fixture(clean.path());
+    fs::write(clean.path().join("a.ts"), provider).expect("apply provider edit");
+    write_caller(clean.path(), 2);
+    let clean = index(clean.path()).await;
+    assert_eq!(edge_rows(&ts).await, edge_rows(&clean).await);
+    let _ = drain();
 
     // Forced full resolution: every stored reference, no filter.
     std::env::set_var("TOKENSAVE_FULL_RESOLVE", "1");

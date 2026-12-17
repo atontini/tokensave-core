@@ -15,7 +15,7 @@ use crate::errors::{Result, TokenSaveError};
 
 /// The highest migration version defined in this file. Bump this and add a
 /// new entry to `run_migration` whenever the schema changes.
-const LATEST_VERSION: u32 = 19;
+const LATEST_VERSION: u32 = 20;
 
 /// Schema for the ambiguity record added in v17 (#412). Used by both
 /// `migrate_v17` and the fresh-schema path, which never replays migrations.
@@ -269,7 +269,7 @@ pub async fn create_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_nodes_file_path ON nodes(file_path);
         CREATE INDEX IF NOT EXISTS idx_nodes_file_path_start_line ON nodes(file_path, start_line);
 
-        CREATE INDEX IF NOT EXISTS idx_edges_source_kind ON edges(source, kind);
+        CREATE INDEX IF NOT EXISTS idx_edges_source_kind_line ON edges(source, kind, line);
         CREATE INDEX IF NOT EXISTS idx_edges_target_kind ON edges(target, kind);
         CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_unique
@@ -540,6 +540,7 @@ async fn run_migration(conn: &Connection, version: u32) -> Result<()> {
         17 => migrate_v17(conn).await,
         18 => migrate_v18(conn).await,
         19 => migrate_v19(conn).await,
+        20 => migrate_v20(conn).await,
         _ => Err(TokenSaveError::Database {
             message: format!("unknown migration version: {version}"),
             operation: "run_migration".to_string(),
@@ -1882,6 +1883,24 @@ async fn migrate_v19(conn: &Connection) -> Result<()> {
     .map_err(|e| TokenSaveError::Database {
         message: format!("v19: failed to index unresolved_refs.reference_leaf: {e}"),
         operation: "migrate_v19".to_string(),
+    })?;
+    Ok(())
+}
+
+/// v20: index the complete call site for set-based edge invalidation (#78).
+/// The new index also serves lookups on the old (source, kind) prefix.
+async fn migrate_v20(conn: &Connection) -> Result<()> {
+    if !table_exists(conn, "edges").await? {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_edges_source_kind_line ON edges(source, kind, line);
+         DROP INDEX IF EXISTS idx_edges_source_kind;",
+    )
+    .await
+    .map_err(|e| TokenSaveError::Database {
+        message: format!("v20: failed to index edge sites: {e}"),
+        operation: "migrate_v20".to_string(),
     })?;
     Ok(())
 }

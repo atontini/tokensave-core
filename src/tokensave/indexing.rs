@@ -597,28 +597,6 @@ impl ScanDirPrune {
 /// `tests/incremental_resolution_test.rs` drives both modes over the same edits
 /// and asserts they agree, which is also what makes the flag a real fallback
 /// rather than a dead branch.
-/// Distinct `(source, line, kind, name)` invalidation keys in `refs`, for the
-/// resolution profile (#77). Computed only while profiling is on: one
-/// `DELETE` runs per reference either way, so the gap between this and the
-/// reference count is the redundant work set-based invalidation (#78) could
-/// remove.
-fn unique_invalidation_keys(refs: &[UnresolvedRef]) -> u64 {
-    if !crate::profile::enabled() {
-        return 0;
-    }
-    refs.iter()
-        .map(|r| {
-            (
-                r.from_node_id.as_str(),
-                r.line,
-                r.reference_kind.as_str(),
-                crate::resolution::simple_ref_name(&r.reference_name),
-            )
-        })
-        .collect::<HashSet<_>>()
-        .len() as u64
-}
-
 fn incremental_resolution_enabled() -> bool {
     std::env::var_os("TOKENSAVE_FULL_RESOLVE").is_none()
 }
@@ -1325,11 +1303,11 @@ impl TokenSave {
             }
             crate::cancel::check("resolve")?;
             let mut invalidate_span = crate::profile::span(ResolvePhase::Invalidate);
-            let deleted = self
+            let (keys, deleted) = self
                 .db
                 .delete_resolved_edges_for_refs_counted(&refs)
                 .await?;
-            invalidate_span.add_rows(unique_invalidation_keys(&refs), deleted);
+            invalidate_span.add_rows(keys, deleted);
             invalidate_span.finish();
             let mut match_span = crate::profile::span(ResolvePhase::Match);
             let (batch_resolved, batch_ambiguous) =

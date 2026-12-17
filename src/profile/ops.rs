@@ -257,7 +257,7 @@ op_enum! {
         RefFilter => "ref_filter",
         /// Deleting prior resolver edges before re-resolution: rows returned
         /// are the unique (source, line, kind, name) keys, rows affected the
-        /// edges deleted. One `DELETE` runs per attempted reference.
+        /// edges deleted. One `DELETE` runs for each nonempty batch.
         Invalidate => "invalidate",
         /// Candidate matching; rows returned are references attempted, rows
         /// affected references resolved.
