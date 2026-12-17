@@ -4140,7 +4140,6 @@ fn bare_name_needs_evidence(lang: &str) -> bool {
 /// lives in. Anything else declines, and a declined reference is simply
 /// unresolved — a missing edge degrades an answer, a fabricated one corrupts
 /// it.
-
 fn is_plausibly_reachable(
     uref: &UnresolvedRef,
     candidate: &Node,
