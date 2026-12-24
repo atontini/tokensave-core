@@ -255,24 +255,30 @@ fn report_skipped_extensions<V: Fn(&str)>(skipped: &[(String, usize)], on_verbos
     }
 }
 
-/// Notes in `partly_indexed` and in the debug log what an extractor could not
-/// read in a file that it otherwise extracted.
+/// Notes in `partly_indexed` what an extractor could not read in a file that it
+/// otherwise extracted.
 fn note_partly_indexed(
     path: &str,
     result: &ExtractionResult,
     partly_indexed: &mut Vec<(String, String)>,
 ) {
-    if result.errors.is_empty() {
+    if !result.errors.is_empty() {
+        partly_indexed.push((path.to_string(), result.errors.join("; ")));
+    }
+}
+
+/// Logs how many files a run indexed only in part. The debug log holds no
+/// paths, so the files themselves are only in the returned result.
+fn log_partly_indexed(partly_indexed: &[(String, String)]) {
+    if partly_indexed.is_empty() {
         return;
     }
-    let reason = result.errors.join("; ");
     event(
         Level::Warn,
         "index",
         "partly_indexed",
-        || serde_json::json!({ "path": path, "reason": &reason }),
+        || serde_json::json!({ "files": partly_indexed.len() }),
     );
-    partly_indexed.push((path.to_string(), reason));
 }
 
 /// Is `target` the project root itself, or one of the root's ancestors?
@@ -906,6 +912,7 @@ impl TokenSave {
         }
 
         extract_span.finish();
+        log_partly_indexed(&partly_indexed);
         on_verbose(&format!(
             "extracted {} nodes, {} edges from {} files in {:.1}s",
             total_nodes,
@@ -1814,6 +1821,7 @@ impl TokenSave {
                 kind: FileKind::Code,
             });
         }
+        log_partly_indexed(&partly_indexed);
         self.db
             .insert_executable_body_documents(&body_documents)
             .await?;
@@ -2454,6 +2462,7 @@ impl TokenSave {
                 kind: FileKind::Code,
             });
         }
+        log_partly_indexed(&partly_indexed);
         self.db
             .insert_executable_body_documents(&body_documents)
             .await?;

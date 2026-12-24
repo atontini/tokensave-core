@@ -2,7 +2,10 @@
 //! annotation macros next to a named return type (#134).
 
 use std::fs;
+use std::path::Path;
+use std::process::Command;
 
+use tokensave_core::debug_log;
 use tokensave_core::extraction::CExtractor;
 use tokensave_core::tokensave::TokenSave;
 use tokensave_core::types::ExtractionResult;
@@ -323,7 +326,7 @@ int second(int a);
 fn a_type_with_an_attribute_macro_is_extracted() {
     let source = "\
 struct aligned {
-	int a;
+	int (*open)(void);
 } __aligned(8);
 
 struct ops {
@@ -331,7 +334,7 @@ struct ops {
 } default_ops;
 
 struct result {
-	int a;
+	int (*cb)(void);
 } *make_result(void);
 ";
     let result = CExtractor::extract_source("include/aligned.h", source);
@@ -393,6 +396,47 @@ async fn index_and_sync_report_partly_indexed_files() {
     let paths: Vec<_> = synced.partly_indexed.iter().map(|(path, _)| path).collect();
     assert_eq!(paths, ["another.c"]);
     assert!(synced.skipped_paths.is_empty());
+}
+
+/// The debug log promises to hold no paths. It goes to standard error, so the
+/// test runs itself with the log turned on.
+#[tokio::test]
+async fn the_debug_log_counts_partly_indexed_files_without_paths() {
+    const PROJECT: &str = "TOKENSAVE_TEST_LOG_PROJECT";
+    if let Some(root) = std::env::var_os(PROJECT) {
+        debug_log::configure(false, None, None);
+        let graph = TokenSave::init(Path::new(&root)).await.expect("init");
+        graph.index_all().await.expect("index");
+        fs::write(Path::new(&root).join("another.c"), UNREADABLE).expect("write");
+        graph.sync().await.expect("sync");
+        let path = "third.c".to_string();
+        fs::write(Path::new(&root).join(&path), UNREADABLE).expect("write");
+        graph.sync_if_stale(&[path]).await.expect("targeted sync");
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().canonicalize().expect("canonical temp dir");
+    fs::write(root.join("broken.c"), UNREADABLE).expect("write");
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "--nocapture",
+            "the_debug_log_counts_partly_indexed_files_without_paths",
+        ])
+        .env(PROJECT, &root)
+        .env("TOKENSAVE_LOG", "warn")
+        .output()
+        .expect("run the test binary");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    let fields: Vec<serde_json::Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["operation"] == "partly_indexed")
+        .map(|event| event["fields"].clone())
+        .collect();
+    // The index, the sync and the targeted sync.
+    assert_eq!(fields, vec![serde_json::json!({ "files": 1 }); 3], "{log}");
 }
 
 #[tokio::test]

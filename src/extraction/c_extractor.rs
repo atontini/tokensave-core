@@ -292,8 +292,20 @@ impl CExtractor {
     /// Extract the function name from a `function_definition` or declaration node.
     /// The name is typically inside a `function_declarator` -> `identifier`.
     fn extract_function_name(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
-        // Look for function_declarator which contains the name
-        if let Some(declarator) = Self::find_descendant_by_kind(node, "function_declarator") {
+        // Look for function_declarator which contains the name. A type defined
+        // in the same declaration can hold function pointers of its own.
+        let mut cursor = node.walk();
+        let declarator = node
+            .children(&mut cursor)
+            .filter(|child| !Self::defines_type(*child))
+            .find_map(|child| {
+                if child.kind() == "function_declarator" {
+                    Some(child)
+                } else {
+                    Self::find_descendant_by_kind(child, "function_declarator")
+                }
+            });
+        if let Some(declarator) = declarator {
             // The function name is the identifier child of the function_declarator
             if let Some(ident) = find_child_by_kind(declarator, "identifier") {
                 return Some(state.node_text(ident));
