@@ -69,8 +69,8 @@ impl Database {
         if documents.is_empty() {
             return Ok(());
         }
-        self.conn()
-            .execute("BEGIN", ())
+        let tx = self
+            .begin_write()
             .await
             .map_err(|e| TokenSaveError::Database {
                 message: format!("failed to begin executable body insert: {e}"),
@@ -99,13 +99,10 @@ impl Database {
             })?;
             stmt.reset();
         }
-        self.conn()
-            .execute("COMMIT", ())
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to commit executable body insert: {e}"),
-                operation: "insert_executable_body_documents".to_string(),
-            })?;
+        tx.commit().await.map_err(|e| TokenSaveError::Database {
+            message: format!("failed to commit executable body insert: {e}"),
+            operation: "insert_executable_body_documents".to_string(),
+        })?;
         Ok(())
     }
 

@@ -37,6 +37,7 @@ mod query;
 mod rename;
 mod runtime;
 mod staleness;
+mod tracked_files;
 mod util;
 mod watch;
 

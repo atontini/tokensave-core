@@ -181,6 +181,15 @@ source is eligible for indexing under the same rules as tracked build scripts
 and source packages. File size limits, explicit exclusions, hidden-path rules,
 and the repository’s ignore rules continue to apply.
 
+The scan enters checked-out submodules with a `.git` pointer file. For their
+files, Core reads the Git index of the submodule itself, also for nested ones.
+Files a submodule tracks under those patterns are therefore indexed with the
+parent. A submodule that is itself in such a folder, for example at
+`vendor/library`, stays out as a whole. As in Git, the parent's `.gitignore`
+does not apply to the tracked files in these folders of a submodule. An
+unreadable submodule index leaves the built-in exclusions in place for that
+submodule only.
+
 When Core reads a legacy config that starts with the generated list of defaults,
 it moves that prefix to `default_exclude`. Custom lists and any appended globs
 remain explicit, including a repeated built-in pattern.

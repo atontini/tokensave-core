@@ -213,6 +213,8 @@ impl Database {
             Some(row) => row.get::<i64>(0).map_err(|error| route_error(&error))? != 0,
             None => false,
         };
+        // An open read makes the write below fail at once if another process holds the lock.
+        drop(rows);
         if routes_exist
             || self
                 .get_metadata("rails_route_counts")
@@ -233,25 +235,15 @@ impl Database {
         }
         let tx_span = super::super::profiled::transaction_span();
         let start = std::time::Instant::now();
-        self.conn()
-            .execute("BEGIN", ())
+        // Dropped on an error, which rolls back.
+        let tx = self
+            .begin_write()
             .await
             .map_err(|error| route_error(&error))?;
-        let result = self.rebuild_rails_routes_inner(start).await;
-        match result {
-            Ok(()) => {
-                if let Err(error) = self.conn().execute("COMMIT", ()).await {
-                    let _ = self.conn().execute("ROLLBACK", ()).await;
-                    return Err(route_error(&error));
-                }
-                tx_span.finish();
-                Ok(())
-            }
-            Err(error) => {
-                let _ = self.conn().execute("ROLLBACK", ()).await;
-                Err(error)
-            }
-        }
+        self.rebuild_rails_routes_inner(start).await?;
+        tx.commit().await.map_err(|error| route_error(&error))?;
+        tx_span.finish();
+        Ok(())
     }
 
     async fn rebuild_rails_routes_inner(&self, start: std::time::Instant) -> Result<()> {
@@ -769,6 +761,33 @@ mod tests {
                 .as_deref(),
             Some("1")
         );
+    }
+
+    /// An open read on the connection makes `SQLite` fail the write at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn route_invalidation_waits_for_another_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routes.db");
+        let (db, _) = Database::initialize(&path).await.unwrap();
+        db.set_metadata("rails_route_counts", r#"{"resolved":1}"#)
+            .await
+            .unwrap();
+        let other = libsql::Builder::new_local(&path).build().await.unwrap();
+        let holder = other.connect().unwrap();
+        holder.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(async move {
+            started.send(()).unwrap();
+            let outcome = db.invalidate_rails_routes().await;
+            (db, outcome)
+        });
+        has_started.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        holder.execute("COMMIT", ()).await.unwrap();
+        let (db, outcome) = writer.await.unwrap();
+        outcome.unwrap();
+        let pending = db.get_metadata("rails_routes_pending").await.unwrap();
+        assert_eq!(pending.as_deref(), Some("1"));
     }
 
     #[tokio::test]

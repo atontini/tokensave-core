@@ -9,7 +9,7 @@ impl Database {
     /// Removes all data from every table.
     pub async fn clear(&self) -> Result<()> {
         let _write_guard = self.lock_writes().await;
-        let tx = self.conn().transaction().await?;
+        let tx = self.begin_write().await?;
         tx.execute_batch(
             "DELETE FROM vectors;
                  DELETE FROM executable_body_fts;

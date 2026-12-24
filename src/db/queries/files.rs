@@ -24,8 +24,8 @@ impl Database {
             return Ok(());
         }
 
-        self.conn()
-            .execute("BEGIN", ())
+        let tx = self
+            .begin_write()
             .await
             .map_err(|e| TokenSaveError::Database {
                 message: format!("failed to begin: {e}"),
@@ -58,13 +58,10 @@ impl Database {
             stmt.reset();
         }
 
-        self.conn()
-            .execute("COMMIT", ())
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to commit: {e}"),
-                operation: "upsert_files".to_string(),
-            })?;
+        tx.commit().await.map_err(|e| TokenSaveError::Database {
+            message: format!("failed to commit: {e}"),
+            operation: "upsert_files".to_string(),
+        })?;
         Ok(())
     }
 
