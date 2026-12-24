@@ -416,6 +416,7 @@ impl Database {
         for item in &mut out {
             let raw = &mut item.reference.reference_name;
             let spelling = crate::extraction::java_calls::spelling(raw);
+            let spelling = crate::extraction::cpp_overloads::spelling(spelling);
             if spelling.len() != raw.len() {
                 *raw = spelling.to_string();
             }

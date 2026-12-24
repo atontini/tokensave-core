@@ -133,6 +133,18 @@ pub(crate) fn get_string_lossy(
     }
 }
 
+/// The source spelling of the reference name in the second column of a query,
+/// without the argument count that a C++ call may carry.
+fn reference_spelling(row: &libsql::Row) -> String {
+    let raw = get_string_lossy(row, 1).unwrap_or_default();
+    let spelling = crate::extraction::cpp_overloads::spelling(&raw);
+    if spelling.len() == raw.len() {
+        raw
+    } else {
+        spelling.to_string()
+    }
+}
+
 /// Like `get_string_lossy` but for nullable columns.
 pub(crate) fn get_opt_string_lossy(
     row: &libsql::Row,

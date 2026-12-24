@@ -2,6 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+mod cpp;
 mod frameworks;
 mod java;
 mod rust_modules;
@@ -1192,6 +1193,18 @@ impl<'a> ReferenceResolver<'a> {
             return self
                 .resolve_java_call(uref)
                 .or_else(|| self.resolve_java_call_on_jvm_type(uref));
+        }
+
+        if let Some((arguments, spelling)) = cpp::decode_call(&uref.reference_name) {
+            return self.resolve_cpp_overload(uref, arguments, spelling);
+        }
+        if uref.reference_kind == EdgeKind::Calls
+            && uref.reference_name.contains("::")
+            && cpp::is_cpp_family(&uref.file_path)
+        {
+            if let Some(resolved) = self.resolve_cpp_qualified_call(uref) {
+                return Some(resolved);
+            }
         }
 
         // Strategy 1: qualified name match (`::`-separated paths, e.g. Rust's
@@ -3315,6 +3328,9 @@ impl<'a> ReferenceResolver<'a> {
         // receiver-qualified sibling at the same site explains any tie (#597).
         if has_typed_receiver_refs(&uref.file_path) && uref.reference_name.contains("::") {
             return None;
+        }
+        if let Some((arguments, spelling)) = cpp::decode_call(&uref.reference_name) {
+            return self.explain_cpp_tie(uref, arguments, spelling);
         }
         let simple_name = simple_ref_name(&uref.reference_name);
         let raw = self.name_cache.get(simple_name)?;

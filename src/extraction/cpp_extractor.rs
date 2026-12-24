@@ -2,11 +2,14 @@
 ///
 /// Parses C++ source files and emits nodes and edges for the code graph.
 /// Handles `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hxx`, `.hh`, `.inl`, `.ipp`, `.tcc` files.
+use std::collections::HashMap;
+use std::mem;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
 use crate::extraction::complexity::{count_complexity, CPP_COMPLEXITY};
+use crate::extraction::cpp_overloads;
 use crate::extraction::ts_state::{extension_ref, find_child_by_kind, has_child_kind};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
@@ -15,11 +18,35 @@ use crate::types::{
 /// Extracts code graph nodes and edges from C++ source files using tree-sitter.
 pub struct CppExtractor;
 
+/// The function that a declarator names (`cv::OpA::run` in
+/// `void cv::OpA::run(int a)`).
+struct DeclaredFunction<'tree> {
+    /// The scope written before the name (`cv::OpA`), without template
+    /// arguments. `None` for an unqualified name.
+    scope: Option<String>,
+    /// Whether the name starts at the global namespace (`::cv::run`).
+    is_global: bool,
+    name: String,
+    /// The declarator that spells the name.
+    declarator: TsNode<'tree>,
+}
+
+/// A call by plain name whose arguments can be counted.
+struct CountedCall {
+    /// Index of the call's reference in `ExtractionState::unresolved_refs`.
+    reference: usize,
+    arguments: usize,
+    /// The callee, with an operator in the form of its node's name.
+    spelling: String,
+    is_operator: bool,
+}
+
 /// Internal state used during AST traversal.
 struct ExtractionState {
     nodes: Vec<Node>,
     edges: Vec<Edge>,
     unresolved_refs: Vec<UnresolvedRef>,
+    counted_calls: Vec<CountedCall>,
     errors: Vec<String>,
     /// Stack of (name, `node_id`) for building qualified names and parent edges.
     node_stack: Vec<(String, String)>,
@@ -44,6 +71,7 @@ impl ExtractionState {
             nodes: Vec::new(),
             edges: Vec::new(),
             unresolved_refs: Vec::new(),
+            counted_calls: Vec::new(),
             errors: Vec::new(),
             node_stack: Vec::new(),
             file_path: file_path.to_string(),
@@ -130,6 +158,7 @@ impl CppExtractor {
         Self::visit_children(&mut state, root);
 
         state.node_stack.pop();
+        Self::record_overload_evidence(&mut state);
 
         Self::build_result(state, start)
     }
@@ -214,6 +243,7 @@ impl CppExtractor {
     /// Extract a function definition (has a body).
     fn visit_function_definition(state: &mut ExtractionState, node: TsNode<'_>) {
         let in_class = state.class_depth > 0;
+        let declared = Self::declared_function(state, node);
 
         // Check for constructor / destructor
         if in_class {
@@ -238,15 +268,17 @@ impl CppExtractor {
             Visibility::Pub
         };
 
-        let name =
-            Self::extract_function_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
+        let qualified_name = Self::function_qualified_name(state, declared.as_ref());
+        let name = declared.as_ref().map_or_else(
+            || "<anonymous>".to_string(),
+            |declared| declared.name.clone(),
+        );
         let signature = Some(Self::extract_function_signature(state, node));
         let docstring = Self::extract_docstring(state, node);
         let start_line = node.start_position().row as u32;
         let end_line = node.end_position().row as u32;
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
-        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
 
         let kind = if in_class {
             if is_pure_virtual {
@@ -297,8 +329,10 @@ impl CppExtractor {
         // link it there, so callers and impact reach the class. The
         // god-class count does not double it with the in-class declaration.
         if !in_class {
-            if let Some((owner, at)) = Self::out_of_line_owner(state, node) {
-                if let Some(r) = extension_ref(&id, &owner, &[], at, &state.file_path) {
+            if let Some(declared) = &declared {
+                if let Some(r) = declared.scope.as_deref().and_then(|scope| {
+                    extension_ref(&id, scope, &[], declared.declarator, &state.file_path)
+                }) {
                     state.unresolved_refs.push(r);
                 }
             }
@@ -480,24 +514,113 @@ impl CppExtractor {
         "~<unknown>".to_string()
     }
 
-    /// The scope of an out-of-line member definition (`Foo` in
-    /// `void Foo::own()`, `Outer::Inner` in `Outer::Inner::run()`) and the
-    /// node to report it at, or `None` for an unqualified function.
-    fn out_of_line_owner<'a>(
+    /// The function that `node`, a definition or a declaration, declares.
+    fn declared_function<'tree>(
         state: &ExtractionState,
-        node: TsNode<'a>,
-    ) -> Option<(String, TsNode<'a>)> {
-        let declarator = Self::find_descendant_by_kind(node, "function_declarator")?;
-        let qualified = declarator
-            .child_by_field_name("declarator")
-            .filter(|d| d.kind() == "qualified_identifier")?;
-        let text = state.node_text(qualified);
-        let (owner, _) = text.rsplit_once("::")?;
-        // Drop template arguments, then keep the last token: error recovery
-        // around CUDA qualifiers can fold the return type into the scope
-        // (`__device__ void Foo::own()` parses `void Foo` as the scope).
+        node: TsNode<'tree>,
+    ) -> Option<DeclaredFunction<'tree>> {
+        let declarator = Self::function_name_declarator(node)?;
+        let mut is_global = false;
+        let mut scope: Vec<String> = Vec::new();
+        let mut leaf = declarator;
+        // `A::B::run` nests: the scope `A`, then the name `B::run`.
+        while leaf.kind() == "qualified_identifier" {
+            // An unknown macro before a definition makes the parser read
+            // `type name` as `type::name`, with the `::` missing.
+            if let Some(separator) = Self::scope_separator(leaf) {
+                let text = &state.source[leaf.start_byte()..separator.start_byte()];
+                match Self::scope_segment(&String::from_utf8_lossy(text)) {
+                    Some(segment) => scope.push(segment),
+                    None => is_global |= scope.is_empty(),
+                }
+            }
+            leaf = leaf.child_by_field_name("name")?;
+        }
+        let name = match leaf.kind() {
+            "template_function" | "template_method" => {
+                state.node_text(leaf.child_by_field_name("name")?)
+            }
+            "operator_name" => Self::operator_name(&state.node_text(leaf)),
+            "operator_cast" => Self::conversion_operator_name(state, leaf),
+            _ => state.node_text(leaf),
+        };
+        Some(DeclaredFunction {
+            scope: (!scope.is_empty()).then(|| scope.join("::")),
+            is_global,
+            name,
+            declarator,
+        })
+    }
+
+    /// Finds the declarator that spells the name of the function that `node`
+    /// declares.
+    fn function_name_declarator(node: TsNode<'_>) -> Option<TsNode<'_>> {
+        // A conversion operator has no function declarator of its own, and its
+        // body may have others.
+        if let Some(declarator) = node.child_by_field_name("declarator") {
+            let is_conversion = match declarator.kind() {
+                "operator_cast" => true,
+                "qualified_identifier" => {
+                    Self::find_descendant_by_kind(declarator, "operator_cast").is_some()
+                }
+                _ => false,
+            };
+            if is_conversion {
+                return Some(declarator);
+            }
+        }
+        let mut outer = Self::find_descendant_by_kind(node, "function_declarator")?;
+        loop {
+            let inner = outer
+                .child_by_field_name("declarator")
+                .or_else(|| Self::unnamed_inner_declarator(outer))?;
+            match inner.kind() {
+                "identifier"
+                | "field_identifier"
+                | "type_identifier"
+                | "destructor_name"
+                | "operator_name"
+                | "template_function"
+                | "template_method"
+                | "qualified_identifier" => return Some(inner),
+                // `WRAP(open)(int fd)`: only the macro knows the name.
+                "function_declarator" if outer.kind() == "function_declarator" => return None,
+                _ => outer = inner,
+            }
+        }
+    }
+
+    /// The declarator inside a reference or parenthesized declarator, for
+    /// which the grammar has no field.
+    fn unnamed_inner_declarator(node: TsNode<'_>) -> Option<TsNode<'_>> {
+        let mut cursor = node.walk();
+        let inner = node.named_children(&mut cursor).find(|child| {
+            child.kind().ends_with("declarator")
+                || matches!(
+                    child.kind(),
+                    "identifier" | "field_identifier" | "qualified_identifier" | "operator_name"
+                )
+        });
+        inner
+    }
+
+    /// The `::` that ends the scope of `qualified`, if the source has it.
+    fn scope_separator(qualified: TsNode<'_>) -> Option<TsNode<'_>> {
+        let mut cursor = qualified.walk();
+        let separator = qualified
+            .children(&mut cursor)
+            .find(|child| child.kind() == "::" && !child.is_missing());
+        separator
+    }
+
+    /// One scope segment without its template arguments (`Vec` for `Vec<T>`).
+    ///
+    /// Only the last word counts: error recovery around CUDA qualifiers can
+    /// fold the return type into the scope (`void Foo` in
+    /// `__device__ void Foo::own()`).
+    fn scope_segment(text: &str) -> Option<String> {
         let mut depth = 0usize;
-        let cleaned: String = owner
+        let plain: String = text
             .chars()
             .filter(|c| match c {
                 '<' => {
@@ -511,43 +634,60 @@ impl CppExtractor {
                 _ => depth == 0,
             })
             .collect();
-        let owner = cleaned.split_whitespace().last()?;
-        (!owner.is_empty()).then(|| (owner.to_string(), qualified))
+        plain.split_whitespace().last().map(str::to_string)
+    }
+
+    /// `operator==` for `operator ==`, and `operator new` for `operator  new`.
+    fn operator_name(text: &str) -> String {
+        const KEYWORD: &str = "operator";
+        let symbol = text.trim().strip_prefix(KEYWORD).unwrap_or(text).trim();
+        if symbol.starts_with(|c: char| c.is_alphabetic()) {
+            let symbol = crate::extraction::collapse_ws(symbol);
+            format!("{KEYWORD} {symbol}")
+        } else {
+            let symbol: String = symbol.split_whitespace().collect();
+            format!("{KEYWORD}{symbol}")
+        }
+    }
+
+    /// `operator bool` for the declarator `operator bool() const`.
+    fn conversion_operator_name(state: &ExtractionState, node: TsNode<'_>) -> String {
+        let end = Self::find_descendant_by_kind(node, "abstract_function_declarator")
+            .map_or(node.end_byte(), |parameters| parameters.start_byte());
+        let text = String::from_utf8_lossy(&state.source[node.start_byte()..end]);
+        crate::extraction::collapse_ws(text.trim())
+    }
+
+    /// The qualified name of a function declared where the traversal stands.
+    ///
+    /// The scope in its declarator continues the enclosing namespaces:
+    /// `void OpA::run()` inside `namespace cv` is `cv::OpA::run`. A class body
+    /// declares its own members, so a scope adds nothing there.
+    fn function_qualified_name(
+        state: &ExtractionState,
+        declared: Option<&DeclaredFunction<'_>>,
+    ) -> String {
+        let Some(declared) = declared else {
+            return format!("{}::<anonymous>", state.qualified_prefix());
+        };
+        let name = &declared.name;
+        if state.class_depth > 0 {
+            return format!("{}::{name}", state.qualified_prefix());
+        }
+        let prefix = if declared.is_global {
+            state.file_path.clone()
+        } else {
+            state.qualified_prefix()
+        };
+        match &declared.scope {
+            Some(scope) => format!("{prefix}::{scope}::{name}"),
+            None => format!("{prefix}::{name}"),
+        }
     }
 
     /// Extract the function name from a `function_definition` or declaration node.
     fn extract_function_name(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
-        if let Some(declarator) = Self::find_descendant_by_kind(node, "function_declarator") {
-            // Check for destructor_name first
-            if let Some(dtor) = find_child_by_kind(declarator, "destructor_name") {
-                return Some(state.node_text(dtor));
-            }
-            // The function name is the identifier child of the function_declarator
-            if let Some(ident) = find_child_by_kind(declarator, "identifier") {
-                return Some(state.node_text(ident));
-            }
-            // Could be a field_identifier (for methods)
-            if let Some(ident) = find_child_by_kind(declarator, "field_identifier") {
-                return Some(state.node_text(ident));
-            }
-            // Could be a qualified_identifier
-            if let Some(qi) = find_child_by_kind(declarator, "qualified_identifier") {
-                if let Some(ident) = find_child_by_kind(qi, "identifier") {
-                    return Some(state.node_text(ident));
-                }
-            }
-            // Could be inside a pointer_declarator -> function_declarator
-            if let Some(ident) = find_child_by_kind(declarator, "parenthesized_declarator") {
-                if let Some(inner_ident) = Self::find_descendant_by_kind(ident, "identifier") {
-                    return Some(state.node_text(inner_ident));
-                }
-            }
-            // type_identifier (for constructors, the name matches the class)
-            if let Some(ident) = find_child_by_kind(declarator, "type_identifier") {
-                return Some(state.node_text(ident));
-            }
-        }
-        None
+        Self::declared_function(state, node).map(|declared| declared.name)
     }
 
     /// Extract the function signature (everything except the body).
@@ -799,8 +939,9 @@ impl CppExtractor {
             Visibility::Pub
         };
 
-        let name =
-            Self::extract_function_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
+        let declared = Self::declared_function(state, node);
+        let qualified_name = Self::function_qualified_name(state, declared.as_ref());
+        let name = declared.map_or_else(|| "<anonymous>".to_string(), |declared| declared.name);
         let text = state.node_text(node);
         let signature = Some(crate::extraction::collapse_ws(
             text.trim().trim_end_matches(';').trim(),
@@ -810,7 +951,6 @@ impl CppExtractor {
         let end_line = node.end_position().row as u32;
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
-        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
         let id = generate_node_id(&state.file_path, &NodeKind::Function, &name, start_line);
 
         let graph_node = Node {
@@ -1329,7 +1469,12 @@ impl CppExtractor {
     fn visit_namespace(state: &mut ExtractionState, node: TsNode<'_>) {
         let name = find_child_by_kind(node, "identifier")
             .or_else(|| find_child_by_kind(node, "namespace_identifier"))
-            .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+            .map(|n| state.node_text(n))
+            .or_else(|| {
+                find_child_by_kind(node, "nested_namespace_specifier")
+                    .map(|nested| Self::nested_namespace_name(state, nested))
+            })
+            .unwrap_or_else(|| "<anonymous>".to_string());
 
         let docstring = Self::extract_docstring(state, node);
         let start_line = node.start_position().row as u32;
@@ -1393,21 +1538,46 @@ impl CppExtractor {
         state.node_stack.pop();
     }
 
+    /// `a::b` for `namespace a::b` and `namespace a::inline b`.
+    fn nested_namespace_name(state: &ExtractionState, node: TsNode<'_>) -> String {
+        let mut names = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "namespace_identifier" => names.push(state.node_text(child)),
+                "nested_namespace_specifier" => {
+                    names.push(Self::nested_namespace_name(state, child));
+                }
+                _ => {}
+            }
+        }
+        names.join("::")
+    }
+
     // -------------------------------------------------------
     // template
     // -------------------------------------------------------
 
     /// Visit a template declaration.
     fn visit_template(state: &mut ExtractionState, node: TsNode<'_>) {
-        let inner_name = Self::extract_template_inner_name(state, node);
-        let name = inner_name.unwrap_or_else(|| "<anonymous>".to_string());
+        let declared = find_child_by_kind(node, "function_definition")
+            .or_else(|| find_child_by_kind(node, "declaration"))
+            .and_then(|inner| Self::declared_function(state, inner));
+        let name = declared
+            .as_ref()
+            .map(|declared| declared.name.clone())
+            .or_else(|| Self::template_class_name(state, node))
+            .unwrap_or_else(|| "<anonymous>".to_string());
 
         let docstring = Self::extract_docstring(state, node);
         let start_line = node.start_position().row as u32;
         let end_line = node.end_position().row as u32;
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
-        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+        let qualified_name = match &declared {
+            Some(_) => Self::function_qualified_name(state, declared.as_ref()),
+            None => format!("{}::{}", state.qualified_prefix(), name),
+        };
         let id = generate_node_id(&state.file_path, &NodeKind::Template, &name, start_line);
         let text = state.node_text(node);
         let signature = text
@@ -1469,21 +1639,11 @@ impl CppExtractor {
         }
     }
 
-    /// Extract the name of the inner declaration in a template.
-    fn extract_template_inner_name(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
-        if let Some(func_def) = find_child_by_kind(node, "function_definition") {
-            return Self::extract_function_name(state, func_def);
-        }
-        if let Some(class_spec) = find_child_by_kind(node, "class_specifier") {
-            return find_child_by_kind(class_spec, "type_identifier").map(|n| state.node_text(n));
-        }
-        if let Some(struct_spec) = find_child_by_kind(node, "struct_specifier") {
-            return find_child_by_kind(struct_spec, "type_identifier").map(|n| state.node_text(n));
-        }
-        if let Some(decl) = find_child_by_kind(node, "declaration") {
-            return Self::extract_function_name(state, decl);
-        }
-        None
+    /// Extract the name of the class or struct in a template.
+    fn template_class_name(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
+        let specifier = find_child_by_kind(node, "class_specifier")
+            .or_else(|| find_child_by_kind(node, "struct_specifier"))?;
+        find_child_by_kind(specifier, "type_identifier").map(|n| state.node_text(n))
     }
 
     // -------------------------------------------------------
@@ -2445,6 +2605,8 @@ impl CppExtractor {
                     if let Some(callee) = child.named_child(0) {
                         let callee_name = state.node_text(callee);
                         Self::extract_godot_binding(state, child, &callee_name, fn_node_id);
+                        let counted = Self::counted_call(state, child);
+                        state.counted_calls.extend(counted);
                         state.unresolved_refs.push(UnresolvedRef {
                             from_node_id: fn_node_id.to_string(),
                             reference_name: callee_name,
@@ -2461,6 +2623,80 @@ impl CppExtractor {
                 if !cursor.goto_next_sibling() {
                     break;
                 }
+            }
+        }
+    }
+
+    /// Reads a call by plain or qualified name. `None` for any other callee
+    /// and for arguments that cannot be counted.
+    fn counted_call(state: &ExtractionState, call: TsNode<'_>) -> Option<CountedCall> {
+        let callee = call.child_by_field_name("function")?;
+        let mut leaf = callee;
+        while leaf.kind() == "qualified_identifier" {
+            leaf = leaf.child_by_field_name("name")?;
+        }
+        let is_operator = leaf.kind() == "operator_name";
+        if !is_operator && leaf.kind() != "identifier" {
+            return None;
+        }
+        let scope = String::from_utf8_lossy(&state.source[callee.start_byte()..leaf.start_byte()]);
+        if scope.contains(|c: char| c == '<' || c.is_whitespace()) {
+            return None;
+        }
+        let name = if is_operator {
+            Self::operator_name(&state.node_text(leaf))
+        } else {
+            state.node_text(leaf)
+        };
+        let arguments = call.child_by_field_name("arguments")?;
+        if arguments.kind() != "argument_list" || arguments.has_error() {
+            return None;
+        }
+        let mut count = 0;
+        let mut cursor = arguments.walk();
+        for argument in arguments.named_children(&mut cursor) {
+            match argument.kind() {
+                "comment" => {}
+                "parameter_pack_expansion" => return None,
+                _ => count += 1,
+            }
+        }
+        Some(CountedCall {
+            reference: state.unresolved_refs.len(),
+            arguments: count,
+            spelling: format!("{scope}{name}"),
+            is_operator,
+        })
+    }
+
+    /// Adds the argument count to the calls that a name alone cannot settle:
+    /// those by qualified name, whose declaration and definition are often in
+    /// other files, and those that name the calling function or one declared
+    /// more than once in this file.
+    ///
+    /// By name and distance alone, `merge(a, 2)` inside `merge(int)` is a call
+    /// of the caller. An operator called by name (`Base::operator=(other)`) is
+    /// nearly always overloaded. Every other reference keeps its source
+    /// spelling.
+    fn record_overload_evidence(state: &mut ExtractionState) {
+        let mut declarations: HashMap<&str, usize> = HashMap::new();
+        let mut callers: HashMap<&str, &str> = HashMap::new();
+        for node in &state.nodes {
+            if cpp_overloads::is_overloadable(&node.kind) {
+                *declarations.entry(node.name.as_str()).or_default() += 1;
+                callers.insert(node.id.as_str(), node.name.as_str());
+            }
+        }
+        for call in mem::take(&mut state.counted_calls) {
+            let Some(reference) = state.unresolved_refs.get_mut(call.reference) else {
+                continue;
+            };
+            let name = call.spelling.rsplit("::").next().unwrap_or_default();
+            let is_overloaded = declarations.get(name).is_some_and(|count| *count > 1);
+            let is_own_name = callers.get(reference.from_node_id.as_str()) == Some(&name);
+            let is_qualified = call.spelling.contains("::");
+            if is_qualified || call.is_operator || is_overloaded || is_own_name {
+                reference.reference_name = cpp_overloads::encode(call.arguments, &call.spelling);
             }
         }
     }

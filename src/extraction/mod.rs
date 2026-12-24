@@ -3,6 +3,7 @@ mod astro_extractor;
 pub mod c_api_macro;
 mod c_extractor;
 mod cpp_extractor;
+pub(crate) mod cpp_overloads;
 mod csharp_extractor;
 mod csharp_overloads;
 mod go_extractor;
