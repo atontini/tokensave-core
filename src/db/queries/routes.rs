@@ -233,25 +233,15 @@ impl Database {
         }
         let tx_span = super::super::profiled::transaction_span();
         let start = std::time::Instant::now();
-        self.conn()
-            .execute("BEGIN", ())
+        // Dropped on an error, which rolls back.
+        let tx = self
+            .begin_write()
             .await
             .map_err(|error| route_error(&error))?;
-        let result = self.rebuild_rails_routes_inner(start).await;
-        match result {
-            Ok(()) => {
-                if let Err(error) = self.conn().execute("COMMIT", ()).await {
-                    let _ = self.conn().execute("ROLLBACK", ()).await;
-                    return Err(route_error(&error));
-                }
-                tx_span.finish();
-                Ok(())
-            }
-            Err(error) => {
-                let _ = self.conn().execute("ROLLBACK", ()).await;
-                Err(error)
-            }
-        }
+        self.rebuild_rails_routes_inner(start).await?;
+        tx.commit().await.map_err(|error| route_error(&error))?;
+        tx_span.finish();
+        Ok(())
     }
 
     async fn rebuild_rails_routes_inner(&self, start: std::time::Instant) -> Result<()> {
