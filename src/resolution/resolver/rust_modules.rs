@@ -5,37 +5,113 @@
 //! without this step their calls bind to the test.
 
 use super::{lang_from_path, module_name, path_scope, HashMap, HashSet, MAX_SCOPE_OWNER_DEPTH};
-use super::{EdgeKind, Node, NodeKind, ReferenceResolver, UnresolvedRef};
+use super::{EdgeKind, Node, NodeKind, ReferenceResolver, UnresolvedRef, SELF_TYPE};
 
 /// Every identifier in the `use` declarations of each Rust file.
 ///
 /// Covers grouped, renamed and glob imports without parsing them. An identifier
 /// too many only leaves a candidate in place.
 #[derive(Default)]
-pub(super) struct RustImports<'a>(HashMap<&'a str, HashSet<&'a str>>);
+pub(super) struct RustImports<'a> {
+    by_file: HashMap<&'a str, HashSet<&'a str>>,
+    /// Every name that some `use ... as name` in the project introduces.
+    aliases: HashSet<&'a str>,
+}
+
+/// The identifiers in a `use` declaration, in source order.
+fn identifiers(import: &str) -> impl Iterator<Item = &str> {
+    import
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|identifier| !identifier.is_empty())
+}
+
+/// The new names in a `use` declaration: `C` in `a::{B as C, D}`.
+pub(in crate::resolution) fn import_aliases(import: &str) -> impl Iterator<Item = &str> {
+    identifiers(import)
+        .zip(identifiers(import).skip(1))
+        .filter(|(keyword, _)| *keyword == "as")
+        .map(|(_, alias)| alias)
+}
+
+/// The type that a `Type::function` path names, without generic arguments.
+/// `None` for `Self`, for a module and for `<T as Trait>::function`.
+pub(in crate::resolution) fn path_type(path: &str) -> Option<&str> {
+    let (qualifier, _) = path.rsplit_once("::")?;
+    let plain = match qualifier.split_once('<') {
+        Some((plain, _)) if qualifier.ends_with('>') => plain.trim_end_matches("::"),
+        Some(_) => return None,
+        None => qualifier,
+    };
+    let name = plain.rsplit("::").next()?;
+    (name != SELF_TYPE && name.starts_with(char::is_uppercase)).then_some(name)
+}
 
 impl<'a> RustImports<'a> {
     pub(super) fn insert(&mut self, node: &'a Node) {
         if node.kind == NodeKind::Use && lang_from_path(&node.file_path) == "rust" {
-            let identifiers = node
-                .name
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .filter(|identifier| !identifier.is_empty());
-            self.0
+            self.by_file
                 .entry(node.file_path.as_str())
                 .or_default()
-                .extend(identifiers);
+                .extend(identifiers(&node.name));
+            self.aliases.extend(import_aliases(&node.name));
         }
     }
 
     fn mentions(&self, file: &str, module: &str) -> bool {
-        self.0
+        self.by_file
             .get(file)
             .is_some_and(|identifiers| identifiers.contains(module))
     }
 }
 
 impl<'a> ReferenceResolver<'a> {
+    /// Keeps the members of the type that a Rust call names.
+    ///
+    /// `Vec::with_capacity()` never calls `Recorder::with_capacity`. A type
+    /// without such a member can still get one from a trait, so the methods
+    /// that a trait declares stay. An alias can stand for any type, so a call
+    /// through one is not narrowed.
+    pub(super) fn narrow_to_rust_type<'n>(
+        &self,
+        uref: &UnresolvedRef,
+        candidates: Vec<&'n Node>,
+    ) -> Vec<&'n Node> {
+        if uref.reference_kind != EdgeKind::Calls || lang_from_path(&uref.file_path) != "rust" {
+            return candidates;
+        }
+        let Some(name) = path_type(&uref.reference_name) else {
+            return candidates;
+        };
+        if self.rust_imports.aliases.contains(name) || self.is_rust_type_alias(name) {
+            return candidates;
+        }
+        let (members, others): (Vec<&Node>, Vec<&Node>) = candidates
+            .into_iter()
+            .partition(|node| self.is_in_scope(node, name));
+        if !members.is_empty() {
+            return members;
+        }
+        others
+            .into_iter()
+            .filter(|node| self.is_trait_member(node))
+            .collect()
+    }
+
+    fn is_rust_type_alias(&self, name: &str) -> bool {
+        self.name_cache.get(name).is_some_and(|nodes| {
+            nodes.iter().any(|node| {
+                node.kind == NodeKind::TypeAlias && lang_from_path(&node.file_path) == "rust"
+            })
+        })
+    }
+
+    fn is_trait_member(&self, node: &Node) -> bool {
+        node.parent_id
+            .as_deref()
+            .and_then(|id| self.node_id_cache.get(id))
+            .is_some_and(|parent| parent.kind == NodeKind::Trait)
+    }
+
     /// Drops functions that a Rust call cannot name from where it stands.
     ///
     /// Returns `candidates` unchanged when nothing would remain, so a module
