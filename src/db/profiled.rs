@@ -180,9 +180,9 @@ impl Database {
     /// commit rolls it back.
     ///
     /// It takes SQLite's write lock at once. A deferred transaction takes it
-    /// at its first write, and if another process has written since its first
-    /// read, SQLite fails it with "database is locked" without waiting for the
-    /// busy timeout (#140). Merely preparing a statement on an FTS5 table
+    /// at its first write. If it has read before, and another process holds the
+    /// lock at that moment or has written since the read, SQLite fails it with
+    /// "database is locked" without waiting for the busy timeout (#140). Merely preparing a statement on an FTS5 table
     /// already reads. Transactions that only read stay deferred.
     pub(crate) async fn begin_write(&self) -> libsql::Result<libsql::Transaction> {
         self.conn()

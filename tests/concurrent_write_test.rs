@@ -7,12 +7,14 @@ use std::time::Duration;
 use tokensave_core::db::Database;
 use tokensave_core::errors::Result;
 use tokensave_core::extraction::CExtractor;
+use tokensave_core::resolution::AmbiguityRefKey;
 use tokensave_core::types::Edge;
 use tokensave_core::types::EdgeKind;
 use tokensave_core::types::ExecutableBodyDocument;
 use tokensave_core::types::ExtractionResult;
 use tokensave_core::types::FileKind;
 use tokensave_core::types::FileRecord;
+use tokio::sync::oneshot;
 
 const FILE: &str = "src/a.c";
 
@@ -31,6 +33,16 @@ fn calls(result: &ExtractionResult) -> Vec<Edge> {
         line: Some(7),
         resolved_by: None,
     }]
+}
+
+fn ref_keys(result: &ExtractionResult) -> Vec<AmbiguityRefKey> {
+    let keys: Vec<_> = result
+        .unresolved_refs
+        .iter()
+        .map(AmbiguityRefKey::from)
+        .collect();
+    assert!(!keys.is_empty(), "the fixture has a call");
+    keys
 }
 
 fn file_record() -> FileRecord {
@@ -54,7 +66,9 @@ fn body(result: &ExtractionResult) -> Vec<ExecutableBodyDocument> {
 }
 
 /// Runs `write` on a connection that has not been used yet, while another one
-/// holds the write lock, and commits the other write a little later.
+/// holds the write lock. The other write commits a little after the task of
+/// `write` has reported that it starts. Nothing outside `SQLite` shows that the
+/// write is already waiting, hence the short sleep after the report.
 async fn write_while_locked<F, W>(path: &Path, write: W) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>> + Send + 'static,
@@ -70,7 +84,13 @@ where
             (),
         )
         .await?;
-    let writer = tokio::spawn(write(Arc::new(db)));
+    let (started, has_started) = oneshot::channel();
+    let write = write(Arc::new(db));
+    let writer = tokio::spawn(async move {
+        started.send(()).expect("the test waits for the start");
+        write.await
+    });
+    has_started.await.expect("the writer starts");
     tokio::time::sleep(Duration::from_millis(200)).await;
     holder.execute("COMMIT", ()).await?;
     writer.await.expect("the write does not panic")
@@ -109,6 +129,11 @@ async fn graph_writes_wait_for_another_writer() {
     check!("upsert_files", |db| db.upsert_files(&[file_record()]));
     check!("replace_ambiguous_calls", |db| db
         .replace_ambiguous_calls(&[FILE.to_string()], &[]));
+    check!("replace_ambiguous_calls_for_refs", |db| db
+        .replace_ambiguous_calls_for_refs(
+            &ref_keys(&extraction()),
+            &[]
+        ));
     check!("rebuild_reopenings", |db| db.rebuild_reopenings());
     check!("rebuild_rails_routes", |db| db.rebuild_rails_routes());
     check!("insert_all", |db| db.insert_all(
@@ -122,7 +147,7 @@ async fn graph_writes_wait_for_another_writer() {
 
     let (db, _) = Database::open(&path).await.expect("open");
     let other = db.get_metadata("other").await.expect("metadata");
-    assert_eq!(other.as_deref(), Some("11"));
+    assert_eq!(other.as_deref(), Some("12"));
 }
 
 /// The transaction holds the write lock from its start, so a failed write must
@@ -155,5 +180,17 @@ async fn a_failed_write_releases_the_lock() {
         let error = outcome.expect_err("the trigger fails the write");
         assert!(error.to_string().contains("injected failure"), "{error}");
     }
+    assert!(db.conn().is_autocommit(), "a transaction is still open");
+
+    // SQLite has no triggers on virtual tables.
+    db.conn()
+        .execute("DROP TABLE executable_body_fts", ())
+        .await
+        .expect("drop table");
+    let error = db
+        .insert_executable_body_documents(&body(&result))
+        .await
+        .expect_err("the table is missing");
+    assert!(error.to_string().contains("no such table"), "{error}");
     assert!(db.conn().is_autocommit(), "a transaction is still open");
 }
