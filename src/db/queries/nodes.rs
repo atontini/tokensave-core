@@ -239,7 +239,6 @@ impl Database {
         let mut sql = String::with_capacity(
             nodes_ref.len() * 400 + surviving_edges.len() * 120 + files.len() * 120,
         );
-        sql.push_str("BEGIN;\n");
 
         // Nodes
         for chunk in nodes_ref.chunks(200) {
@@ -377,16 +376,13 @@ impl Database {
             sql.push_str(";\n");
         }
 
-        sql.push_str("COMMIT;\n");
-
-        self.conn()
-            .execute_batch(&sql)
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to bulk insert: {e}"),
-                operation: "insert_all".to_string(),
-            })?;
-        Ok(())
+        let failed = |e: libsql::Error| TokenSaveError::Database {
+            message: format!("failed to bulk insert: {e}"),
+            operation: "insert_all".to_string(),
+        };
+        let tx = self.begin_write().await.map_err(failed)?;
+        tx.execute_batch(&sql).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)
     }
 
     /// Inserts nodes using a prepared statement: parse SQL once, then
@@ -406,8 +402,8 @@ impl Database {
             return Ok(());
         }
 
-        self.conn()
-            .execute("BEGIN", ())
+        let tx = self
+            .begin_write()
             .await
             .map_err(|e| TokenSaveError::Database {
                 message: format!("failed to begin: {e}"),
@@ -470,13 +466,10 @@ impl Database {
             stmt.reset();
         }
 
-        self.conn()
-            .execute("COMMIT", ())
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to commit: {e}"),
-                operation: "insert_nodes".to_string(),
-            })?;
+        tx.commit().await.map_err(|e| TokenSaveError::Database {
+            message: format!("failed to commit: {e}"),
+            operation: "insert_nodes".to_string(),
+        })?;
         Ok(())
     }
 
@@ -718,7 +711,7 @@ impl Database {
             return Ok(());
         }
         let _write_guard = self.lock_writes().await;
-        let tx = self.conn().transaction().await?;
+        let tx = self.begin_write().await?;
         if !files.is_empty() {
             let stmt = tx
                 .prepare("DELETE FROM ambiguous_calls WHERE file_path = ?1")
@@ -769,7 +762,7 @@ impl Database {
             return Ok(());
         }
         let _write_guard = self.lock_writes().await;
-        let tx = self.conn().transaction().await?;
+        let tx = self.begin_write().await?;
         if !refs.is_empty() {
             let stmt = tx
                 .prepare(
@@ -1261,7 +1254,7 @@ impl Database {
         // (#563).
         let _write_guard = self.lock_writes().await;
         let tx_span = super::super::profiled::transaction_span();
-        let tx = self.conn().transaction().await?;
+        let tx = self.begin_write().await?;
         tx.execute(
             "DELETE FROM executable_body_fts WHERE file_path = ?1",
             params![file_path],

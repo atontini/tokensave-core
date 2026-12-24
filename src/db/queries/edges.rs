@@ -180,8 +180,8 @@ impl Database {
     pub async fn rebuild_reopenings(&self) -> Result<()> {
         let _write_guard = self.lock_writes().await;
         let tx_span = super::super::profiled::transaction_span();
-        self.conn()
-            .execute("BEGIN", ())
+        let tx = self
+            .begin_write()
             .await
             .map_err(|e| TokenSaveError::Database {
                 message: format!("failed to begin Ruby reopening rebuild: {e}"),
@@ -362,17 +362,17 @@ impl Database {
         .await;
 
         match result {
-            Ok(()) => self
-                .conn()
-                .execute("COMMIT", ())
-                .await
-                .map(|_| tx_span.finish())
-                .map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to commit Ruby reopening rebuild: {e}"),
-                    operation: "rebuild_ruby_reopenings".to_string(),
-                }),
+            Ok(()) => {
+                tx.commit()
+                    .await
+                    .map(|()| tx_span.finish())
+                    .map_err(|e| TokenSaveError::Database {
+                        message: format!("failed to commit Ruby reopening rebuild: {e}"),
+                        operation: "rebuild_ruby_reopenings".to_string(),
+                    })
+            }
             Err(e) => {
-                let _ = self.conn().execute("ROLLBACK", ()).await;
+                let _ = tx.rollback().await;
                 Err(TokenSaveError::Database {
                     message: format!("failed to rebuild Ruby reopenings: {e}"),
                     operation: "rebuild_ruby_reopenings".to_string(),
@@ -444,8 +444,8 @@ impl Database {
             return Ok(());
         }
 
-        self.conn()
-            .execute("BEGIN", ())
+        let tx = self
+            .begin_write()
             .await
             .map_err(|e| TokenSaveError::Database {
                 message: format!("failed to begin: {e}"),
@@ -505,13 +505,10 @@ impl Database {
             stmt.reset();
         }
 
-        self.conn()
-            .execute("COMMIT", ())
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to commit: {e}"),
-                operation: "insert_edges".to_string(),
-            })?;
+        tx.commit().await.map_err(|e| TokenSaveError::Database {
+            message: format!("failed to commit: {e}"),
+            operation: "insert_edges".to_string(),
+        })?;
         self.refresh_trait_dispatch_callers().await?;
         Ok(())
     }
