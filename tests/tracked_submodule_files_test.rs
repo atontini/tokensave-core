@@ -306,9 +306,9 @@ async fn hook_variables_do_not_reach_the_submodule() {
     let output = Command::new(std::env::current_exe().expect("test binary"))
         .args(["--exact", "hook_variables_do_not_reach_the_submodule"])
         .env(PROJECT, &outer)
-        .env("GIT_DIR", outer.join(".git"))
-        .env("GIT_WORK_TREE", &outer)
-        .env("GIT_INDEX_FILE", outer.join(".git/index"))
+        .current_dir(&outer)
+        .env("GIT_DIR", ".git")
+        .env("GIT_INDEX_FILE", ".git/index")
         .env("GIT_PREFIX", "")
         .output()
         .expect("run the test binary");
