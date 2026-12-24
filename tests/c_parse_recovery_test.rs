@@ -254,25 +254,6 @@ cold int rare(void)
     }
 }
 
-#[test]
-fn a_macro_on_an_earlier_line_does_not_join_the_next_declaration() {
-    let source = "\
-__BEGIN_DECLS
-
-/* About foo. */
-int foo(void);
-";
-    let result = CExtractor::extract_source("include/foo.h", source);
-    let foo = result
-        .nodes
-        .iter()
-        .find(|node| node.name == "foo")
-        .expect("foo");
-    assert_eq!(foo.signature.as_deref(), Some("int foo(void)"));
-    assert_eq!(foo.start_line, 3);
-    assert_eq!(foo.docstring.as_deref(), Some("About foo."));
-}
-
 /// Without any declaration the parser can place, the whole tree is one error.
 #[test]
 fn an_error_at_the_root_hides_no_function_and_adds_no_local_variable() {
@@ -336,13 +317,221 @@ struct ops {
 struct result {
 	int (*cb)(void);
 } *make_result(void);
+
+struct line {
+	int a;
+} __aligned(CACHE_LINE);
+
+struct pair {
+	int a;
+} __make_pair(void);
 ";
     let result = CExtractor::extract_source("include/aligned.h", source);
     assert_eq!(
         names(&result, NodeKind::Struct),
-        ["aligned", "ops", "result"]
+        ["aligned", "ops", "result", "line", "pair"]
     );
-    assert_eq!(names(&result, NodeKind::Function), ["make_result"]);
+    assert_eq!(
+        names(&result, NodeKind::Function),
+        ["make_result", "__make_pair"]
+    );
+}
+
+/// The first word after the API macro was blanked is not in the first column.
+#[test]
+fn an_api_macro_does_not_hide_declarations_next_to_an_error() {
+    let source = "\
+#ifndef LIB_H
+#ifdef __cplusplus
+extern \"C\" {
+#endif
+LIB_API int first(int a);
+LIB_API const char *second(int a);
+LIB_API int limit;
+struct unread {
+** not a comment
+";
+    let result = CExtractor::extract_source("include/lib.h", source);
+    assert_eq!(names(&result, NodeKind::Function), ["first", "second"]);
+    assert_eq!(names(&result, NodeKind::Static), ["limit"]);
+}
+
+/// The whole block parses, so there is no error node.
+#[test]
+fn a_complete_linkage_block_is_read() {
+    let source = "\
+extern \"C\" {
+	int first(int a);
+	static int limit = 3;
+}
+";
+    let result = CExtractor::extract_source("include/first.h", source);
+    assert_eq!(names(&result, NodeKind::Function), ["first"]);
+    assert_eq!(names(&result, NodeKind::Static), ["limit"]);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+}
+
+/// A function that the parser cannot read, and more code after it.
+fn after_an_unread_function(rest: &str) -> String {
+    format!(
+        "\
+int broken(int a)
+{{
+	int local = 0;
+#ifdef A
+	if (a) {{
+#else
+	if (!a) {{
+#endif
+	while (a) {{
+#ifdef B
+	if (a) {{
+#else
+	if (!a) {{
+#endif
+{rest}"
+    )
+}
+
+#[test]
+fn functions_in_a_conditional_after_an_unread_function_are_extracted() {
+    let source = after_an_unread_function(
+        "\
+#ifdef HAVE_TLS
+static int inside(int a)
+{
+	return helper(a);
+}
+#endif
+",
+    );
+    let result = CExtractor::extract_source("lib/tls.c", &source);
+    assert_eq!(names(&result, NodeKind::Function), ["inside"]);
+    assert!(names(&result, NodeKind::Static).is_empty());
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+}
+
+#[test]
+fn indented_functions_and_types_after_an_unread_function_are_extracted() {
+    let source = after_an_unread_function(
+        "\
+  static int indented(int a) {
+    return a;
+  }
+  int prototype(int a);
+  struct item { int a; };
+  long (*local_callback)(int a);
+",
+    );
+    let result = CExtractor::extract_source("src/prim.c", &source);
+    assert_eq!(
+        names(&result, NodeKind::Function),
+        ["indented", "prototype"]
+    );
+    assert_eq!(names(&result, NodeKind::Struct), ["item"]);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+}
+
+/// glibc headers close with `__END_DECLS`, which the grammar does not know.
+#[test]
+fn the_last_function_before_end_decls_is_extracted() {
+    let source = "\
+#ifndef H
+#define H
+__BEGIN_DECLS
+
+extern int flock (int fd, int op) __THROW;
+
+__END_DECLS
+
+#endif
+";
+    let result = CExtractor::extract_source("sys/file.h", source);
+    assert_eq!(names(&result, NodeKind::Function), ["flock"]);
+}
+
+#[test]
+fn an_unread_prototype_is_reported() {
+    let source = "\
+extern int first (int a) __THROW;
+
+extern int last (int a) __THROW;
+";
+    let result = CExtractor::extract_source("sys/first.h", source);
+    assert!(names(&result, NodeKind::Function).is_empty());
+    let [error] = result.errors.as_slice() else {
+        panic!("{:?}", result.errors);
+    };
+    assert!(error.ends_with("near line 1"), "{error}");
+}
+
+#[test]
+fn a_return_type_before_a_blank_line_keeps_the_function() {
+    let source = "\
+gboolean
+
+my_func(GtkWidget *w)
+{
+	return other(w);
+}
+";
+    let result = CExtractor::extract_source("ui/widget.c", source);
+    assert_eq!(names(&result, NodeKind::Function), ["my_func"]);
+}
+
+/// The shape of `pcre2_substitute`. The grammar ends the macro at its comment
+/// and takes `while (0)` and the next word for a statement. Without
+/// `CALL_CONVENTION`, that word would be the `int` of the function.
+#[test]
+fn a_function_that_only_the_original_text_shows_is_extracted() {
+    let source = "\
+#define STEP() \\
+  do { \\
+    /* Care! */ \\
+    step(); \\
+  } \\
+  while (0)
+
+LIB_EXPORT int CALL_CONVENTION
+substitute(const code_t *code, SPTR subject, SIZE length,
+  UCHAR *buffer, SIZE *blength)
+{
+int rc;
+uint32_t options = 0;
+int (*callback)(int) = NULL;
+return helper(rc);
+}
+
+int later(int a)
+{
+return a;
+}
+";
+    let result = CExtractor::extract_source("src/substitute.c", source);
+    assert_eq!(names(&result, NodeKind::Function), ["substitute", "later"]);
+    let statics = names(&result, NodeKind::Static);
+    assert!(statics.is_empty(), "{statics:?}");
+}
+
+/// Error recovery invents nodes without any text.
+#[test]
+fn no_symbol_has_an_empty_name() {
+    for source in [
+        "typedef struct node { int a; }\nnode_t\n\n;\n",
+        "typedef struct TAG TAG;\n",
+        "typedef struct x { int a; } ;\n",
+        "struct flags { int : 4; int b : 1; };\n",
+        "typedef int;\n#define\n",
+        "int = 3;\nint (*)(void);\n",
+    ] {
+        let result = CExtractor::extract_source("src/node.c", source);
+        for node in &result.nodes {
+            assert!(!node.name.is_empty(), "{source}: {node:?}");
+        }
+    }
+    let source = "typedef struct node { int a; }\nnode_t\n\n;\n";
+    let result = CExtractor::extract_source("src/node.c", source);
+    assert_eq!(names(&result, NodeKind::Typedef), ["node_t"]);
 }
 
 const UNREADABLE: &str = "\
@@ -386,7 +575,7 @@ async fn index_and_sync_report_partly_indexed_files() {
         panic!("{:?}", indexed.partly_indexed);
     };
     assert_eq!(path, "broken.c");
-    assert!(reason.contains("near line 2"), "{reason}");
+    assert!(reason.contains("near line 1"), "{reason}");
 
     // A sync reports the files it reads.
     let unchanged = graph.sync().await.expect("sync");

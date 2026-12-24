@@ -2,6 +2,7 @@
 ///
 /// Parses C source files and emits nodes and edges for the code graph.
 /// Handles `.c` and `.h` files.
+use std::mem;
 use std::time::Instant;
 
 use tree_sitter::{Node as TsNode, Parser, Tree};
@@ -16,20 +17,14 @@ use crate::types::{
 /// Extracts code graph nodes and edges from C source files using tree-sitter.
 pub struct CExtractor;
 
-/// State of the search for declarations in a range that did not parse.
+/// The file-level declarations of a parse tree, in the order of the source.
 #[derive(Default)]
-struct UnparsedRange {
-    /// Open braces of declarations that did not parse, to tell their local
-    /// variables from file-level ones.
+struct Declarations<'tree> {
+    nodes: Vec<TsNode<'tree>>,
+    /// Braces, and variables inside of them, of declarations that did not parse.
+    unread: Vec<TsNode<'tree>>,
+    /// The number of those braces that are open. A variable in there is local.
     depth: usize,
-    /// The row of the first declaration that was left out.
-    first_skipped: Option<usize>,
-}
-
-impl UnparsedRange {
-    fn skip(&mut self, node: TsNode<'_>) {
-        self.first_skipped.get_or_insert(node.start_position().row);
-    }
 }
 
 impl CExtractor {
@@ -53,6 +48,11 @@ impl CExtractor {
                 return state.build_result(start);
             }
         };
+        // Any change of the text can make error recovery give up elsewhere, so
+        // without a clean result, the original text has a say as well.
+        let original_tree = (parse_text.is_some() && tree.root_node().has_error())
+            .then(|| Self::parse_source(source).ok())
+            .flatten();
 
         // Create the File root node.
         let file_node = Node {
@@ -90,11 +90,21 @@ impl CExtractor {
         state.node_stack.push((file_path.to_string(), file_node_id));
 
         // Walk the AST.
-        let root = tree.root_node();
-        if root.is_error() {
-            Self::visit_unparsed_range(&mut state, root);
-        } else {
-            Self::visit_children(&mut state, root);
+        let mut declarations = Declarations::default();
+        Self::collect_declarations(&state, tree.root_node(), &mut declarations);
+        if let Some(original_tree) = &original_tree {
+            let mut original = Declarations::default();
+            Self::collect_declarations(&state, original_tree.root_node(), &mut original);
+            declarations.nodes = Self::add_lost(&state, declarations.nodes, original.nodes);
+        }
+        for node in &declarations.nodes {
+            Self::visit_node(&mut state, *node);
+        }
+        if let Some(node) = Self::first_missing(&state, &declarations) {
+            state.errors.push(format!(
+                "partly indexed: the C parser could not read the declaration near line {}",
+                node.start_position().row + 1,
+            ));
         }
 
         state.node_stack.pop();
@@ -139,80 +149,170 @@ impl CExtractor {
             "enum_specifier" => Self::visit_standalone_enum(state, node),
             "preproc_def" => Self::visit_preproc_def(state, node),
             "preproc_include" => Self::visit_preproc_include(state, node),
-            // A conditional block carries no symbol itself, but its body does.
-            // Without this every declaration inside an `#if` / `#ifdef` is
-            // invisible -- which silently drops whole files: the `#ifndef FOO_H`
-            // include-guard idiom wraps an entire header. Both arms of an
-            // `#if/#else` are extracted: deciding which one compiles needs a
-            // preprocessor, and dropping both is strictly worse.
-            "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif"
-            | "preproc_elifdef" => Self::visit_children(state, node),
-            "ERROR" => Self::visit_unparsed_range(state, node),
             _ => {
                 // For other node types, skip. Comments are picked up as docstrings.
             }
         }
     }
 
-    /// Extract the declarations in a range that the parser could not place.
+    /// Collect the file-level declarations among the children of `node`.
     ///
     /// When a function defeats error recovery, its head, its statements and
-    /// everything after it, often the rest of the file, end up as children of
-    /// one `ERROR` node. The later declarations are intact there.
-    fn visit_unparsed_range(state: &mut ExtractionState, node: TsNode<'_>) {
-        let mut range = UnparsedRange::default();
-        Self::recover_declarations(state, node, &mut range);
-        if let Some(row) = range.first_skipped {
-            state.errors.push(format!(
-                "partly indexed: the C parser could not read the declaration near line {}",
-                row + 1,
-            ));
-        }
-    }
-
-    /// The count of open braces is off where both arms of an `#if` open one.
-    /// So, as in most C code, only text in the first column counts as
-    /// file-level, and a `}` or a function definition there resets the count.
-    fn recover_declarations(
-        state: &mut ExtractionState,
-        node: TsNode<'_>,
-        range: &mut UnparsedRange,
+    /// everything after it, often the rest of the file, end up as siblings,
+    /// mostly in one `ERROR` node. The later declarations are intact there.
+    /// Only the variables of the lost function are left out.
+    fn collect_declarations<'tree>(
+        state: &ExtractionState,
+        node: TsNode<'tree>,
+        found: &mut Declarations<'tree>,
     ) {
         let mut after_string = false;
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            let in_first_column = child.start_position().column == 0;
-            let previous_string =
-                std::mem::replace(&mut after_string, child.kind() == "string_literal");
+            let previous_string = mem::replace(&mut after_string, child.kind() == "string_literal");
             match child.kind() {
-                // `extern "C" {` holds declarations.
+                // A conditional block carries no symbol itself, but its body does.
+                // Without this every declaration inside an `#if` / `#ifdef` is
+                // invisible -- which silently drops whole files: the `#ifndef FOO_H`
+                // include-guard idiom wraps an entire header. Both arms of an
+                // `#if/#else` are extracted: deciding which one compiles needs a
+                // preprocessor, and dropping both is strictly worse.
+                "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif"
+                | "preproc_elifdef" | "ERROR" => Self::collect_declarations(state, child, found),
+                // `extern "C" { ... }`. Without the closing brace, which can be
+                // in another `#ifdef`, the parts are siblings.
+                "linkage_specification" | "declaration_list" => {
+                    Self::collect_declarations(state, child, found);
+                }
+                "{" | "}" if node.kind() == "declaration_list" => {}
                 "{" if previous_string => {}
+                // Every other brace belongs to a declaration that has no node.
                 "{" => {
-                    range.depth += 1;
-                    range.skip(child);
+                    found.depth += 1;
+                    found.unread.push(child);
                 }
-                "}" => range.depth = range.depth.saturating_sub(1),
-                "ERROR" => Self::recover_declarations(state, child, range),
+                "}" => found.depth = found.depth.saturating_sub(1),
+                "function_declarator" => found.unread.push(child),
+                "declaration" if found.depth > 0 && Self::is_local_variable(child) => {
+                    found.unread.push(child);
+                }
                 "function_definition"
-                    if in_first_column && Self::extract_function_name(state, child).is_some() =>
-                {
-                    range.depth = 0;
-                    Self::visit_node(state, child);
+                | "declaration"
+                | "type_definition"
+                | "struct_specifier"
+                | "union_specifier"
+                | "enum_specifier"
+                | "preproc_def"
+                | "preproc_include" => {
+                    found.nodes.push(child);
                 }
-                "function_definition" => range.skip(child),
-                // A macro is never local to a function.
-                "preproc_def" if in_first_column => Self::visit_node(state, child),
-                _ if in_first_column && range.depth == 0 => Self::visit_node(state, child),
-                "declaration" | "type_definition" | "preproc_def" | "preproc_if"
-                | "preproc_ifdef" => range.skip(child),
-                _ if Self::defines_type(child) => range.skip(child),
                 _ => {}
             }
+            // Both arms of an `#if` can open a brace that is closed once. By
+            // convention, a brace in the first column ends the declaration.
             let end = child.end_byte();
             if child.end_position().column == 1 && state.source.get(end - 1..end) == Some(b"}") {
-                range.depth = 0;
+                found.depth = 0;
             }
         }
+    }
+
+    /// Adds to `found` the declarations from the parse of the original text that
+    /// have no counterpart there. `found` wins where it has an intact
+    /// declaration, because the original text can be misread.
+    fn add_lost<'tree>(
+        state: &ExtractionState,
+        found: Vec<TsNode<'tree>>,
+        original: Vec<TsNode<'tree>>,
+    ) -> Vec<TsNode<'tree>> {
+        let mut is_replaced = vec![false; found.len()];
+        let mut lost = Vec::new();
+        for node in original {
+            let first = found.partition_point(|other| other.end_byte() <= node.start_byte());
+            let count =
+                found[first..].partition_point(|other| other.start_byte() < node.end_byte());
+            let overlap = first..first + count;
+            let is_function = node.kind() == "function_definition" && Self::is_intact(state, node);
+            let has_counterpart = found[overlap.clone()].iter().any(|other| {
+                let is_same = other.start_byte() == node.start_byte()
+                    && (other.kind() == node.kind()
+                        || Self::extract_function_name(state, *other).is_some_and(|name| {
+                            Self::extract_function_name(state, node) == Some(name)
+                        }));
+                // What is left of the statements of a function is no counterpart.
+                let is_part = is_function
+                    && !matches!(other.kind(), "function_definition" | "type_definition")
+                    && (other.kind() != "declaration" || Self::is_variable(*other));
+                is_same || (Self::is_intact(state, *other) && !is_part)
+            });
+            if !has_counterpart {
+                lost.push(node);
+                if is_function {
+                    is_replaced[overlap].fill(true);
+                }
+            }
+        }
+        let mut nodes: Vec<_> = found
+            .into_iter()
+            .zip(is_replaced)
+            .filter_map(|(node, is_replaced)| (!is_replaced).then_some(node))
+            .chain(lost)
+            .collect();
+        nodes.sort_by_key(TsNode::start_byte);
+        nodes
+    }
+
+    /// Whether the parser could read a declaration. In a function, its name and
+    /// parameters count. Between them and the body, the grammar allows old-style
+    /// parameters, and then whole functions with an error can end up there.
+    fn is_intact(state: &ExtractionState, node: TsNode<'_>) -> bool {
+        if node.kind() != "function_definition" {
+            return !node.has_error();
+        }
+        let mut cursor = node.walk();
+        let is_head_intact = node
+            .children(&mut cursor)
+            .filter(|child| child.kind() == "declaration" || child.kind().ends_with("_declarator"))
+            .all(|child| !child.has_error());
+        is_head_intact && Self::extract_function_name(state, node).is_some()
+    }
+
+    /// The first token of an unread declaration that none of the collected
+    /// functions contains.
+    fn first_missing<'tree>(
+        state: &ExtractionState,
+        declarations: &Declarations<'tree>,
+    ) -> Option<TsNode<'tree>> {
+        declarations.unread.iter().copied().find(|unread| {
+            let nodes = &declarations.nodes;
+            let next = nodes.partition_point(|node| node.start_byte() <= unread.start_byte());
+            !next.checked_sub(1).is_some_and(|index| {
+                nodes[index].end_byte() >= unread.end_byte() && Self::is_intact(state, nodes[index])
+            })
+        })
+    }
+
+    /// Whether a declaration inside of an unread one only declares a variable.
+    /// One that starts in the first column is not indented like the body of a
+    /// function, so the braces were counted wrong.
+    fn is_local_variable(declaration: TsNode<'_>) -> bool {
+        let mut cursor = declaration.walk();
+        declaration.start_position().column > 0
+            && Self::is_variable(declaration)
+            && !declaration
+                .children(&mut cursor)
+                .any(|child| Self::defines_type(child))
+    }
+
+    /// Whether a declaration declares no function. A pointer to one is a variable.
+    fn is_variable(declaration: TsNode<'_>) -> bool {
+        let Some(function) = Self::function_declarator(declaration) else {
+            return true;
+        };
+        find_child_by_kind(function, "parenthesized_declarator").is_some_and(|inner| {
+            Self::find_descendant_by_kind(inner, "pointer_declarator").is_some()
+                && Self::find_descendant_by_kind(inner, "function_declarator").is_none()
+        })
     }
 
     // -------------------------------------------------------
@@ -289,11 +389,9 @@ impl CExtractor {
         }
     }
 
-    /// Extract the function name from a `function_definition` or declaration node.
-    /// The name is typically inside a `function_declarator` -> `identifier`.
-    fn extract_function_name(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
-        // Look for function_declarator which contains the name. A type defined
-        // in the same declaration can hold function pointers of its own.
+    /// The declarator of the function that a declaration declares or defines. A
+    /// type defined in the same declaration can hold function pointers of its own.
+    fn function_declarator(node: TsNode<'_>) -> Option<TsNode<'_>> {
         let mut cursor = node.walk();
         let declarator = node
             .children(&mut cursor)
@@ -305,20 +403,33 @@ impl CExtractor {
                     Self::find_descendant_by_kind(child, "function_declarator")
                 }
             });
-        if let Some(declarator) = declarator {
+        declarator
+    }
+
+    /// Extract the function name from a `function_definition` or declaration node.
+    /// The name is typically inside a `function_declarator` -> `identifier`.
+    fn extract_function_name(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
+        if let Some(declarator) = Self::function_declarator(node) {
             // The function name is the identifier child of the function_declarator
             if let Some(ident) = find_child_by_kind(declarator, "identifier") {
-                return Some(state.node_text(ident));
+                return Self::name_text(state, ident);
             }
             // Could also be inside a pointer_declarator -> function_declarator
             if let Some(ident) = find_child_by_kind(declarator, "parenthesized_declarator") {
                 // For function pointer patterns, try finding identifier deeper
                 if let Some(inner_ident) = Self::find_descendant_by_kind(ident, "identifier") {
-                    return Some(state.node_text(inner_ident));
+                    return Self::name_text(state, inner_ident);
                 }
             }
         }
         None
+    }
+
+    /// The text of a node that names a symbol. Error recovery invents
+    /// identifiers without any text, and no symbol may have an empty name.
+    fn name_text(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
+        let name = state.node_text(node);
+        (!name.is_empty()).then_some(name)
     }
 
     /// Extract the function signature (everything except the body).
@@ -339,22 +450,18 @@ impl CExtractor {
     /// Visit a declaration node. This can be a function prototype, global variable,
     /// or other declaration.
     fn visit_declaration(state: &mut ExtractionState, node: TsNode<'_>) {
-        let mut cursor = node.walk();
-        let (types, others): (Vec<_>, Vec<_>) = node
-            .children(&mut cursor)
-            .partition(|child| Self::defines_type(*child));
-        // A prototype. Function pointers in the body of a type do not count.
-        if others.iter().any(|child| {
-            child.kind() == "function_declarator"
-                || Self::find_descendant_by_kind(*child, "function_declarator").is_some()
-        }) {
+        // A prototype.
+        if Self::function_declarator(node).is_some() {
+            let mut cursor = node.walk();
+            let types: Vec<_> = node
+                .children(&mut cursor)
+                .filter(|child| Self::defines_type(*child))
+                .collect();
             for node in &types {
                 Self::visit_node(state, *node);
             }
             // `struct foo { ... } __aligned(8);` only looks like a prototype.
-            let is_attribute = !types.is_empty()
-                && Self::extract_function_name(state, node)
-                    .is_some_and(|name| name.starts_with("__"));
+            let is_attribute = !types.is_empty() && Self::is_attribute_macro(state, node);
             if !is_attribute {
                 Self::visit_function_prototype(state, node);
             }
@@ -375,6 +482,20 @@ impl CExtractor {
 
         // Otherwise, treat as a global variable declaration
         Self::visit_global_variable(state, node);
+    }
+
+    /// Whether the declarator of `declaration` is a macro call such as
+    /// `__aligned(8)`. Parameters tell a function, unless a constant such as
+    /// `__aligned(SMP_CACHE_BYTES)` looks like the type of one.
+    fn is_attribute_macro(state: &ExtractionState, declaration: TsNode<'_>) -> bool {
+        const TAKE_A_CONSTANT: [&str; 3] = ["__aligned", "__mode", "__section"];
+        let Some(name) = Self::extract_function_name(state, declaration) else {
+            return false;
+        };
+        TAKE_A_CONSTANT.contains(&name.as_str())
+            || (name.starts_with("__")
+                && Self::function_declarator(declaration)
+                    .is_some_and(|declarator| declarator.has_error()))
     }
 
     /// Whether `node` is a struct, union or enum with a body.
@@ -542,8 +663,11 @@ impl CExtractor {
             loop {
                 let child = cursor.node();
                 match child.kind() {
-                    // Error recovery invents identifiers without a name.
-                    "identifier" if !child.is_missing() => return Some(state.node_text(child)),
+                    "identifier" => {
+                        if let Some(name) = Self::name_text(state, child) {
+                            return Some(name);
+                        }
+                    }
                     "pointer_declarator" | "array_declarator" | "parenthesized_declarator" => {
                         if let Some(name) = Self::declarator_identifier(state, child) {
                             return Some(name);
@@ -665,7 +789,8 @@ impl CExtractor {
         // Also create a Struct node if it has a body
         if find_child_by_kind(struct_spec, "field_declaration_list").is_some() {
             let struct_name = find_child_by_kind(struct_spec, "type_identifier")
-                .map_or_else(|| typedef_name.clone(), |n| state.node_text(n));
+                .and_then(|n| Self::name_text(state, n))
+                .unwrap_or_else(|| typedef_name.clone());
 
             Self::create_struct_node(state, &struct_name, struct_spec, docstring);
         }
@@ -742,7 +867,8 @@ impl CExtractor {
         // Also create a Union node if it has a body
         if find_child_by_kind(union_spec, "field_declaration_list").is_some() {
             let union_name = find_child_by_kind(union_spec, "type_identifier")
-                .map_or_else(|| typedef_name.clone(), |n| state.node_text(n));
+                .and_then(|n| Self::name_text(state, n))
+                .unwrap_or_else(|| typedef_name.clone());
 
             Self::create_union_node(state, &union_name, union_spec, docstring);
         }
@@ -819,7 +945,8 @@ impl CExtractor {
         // Also create an Enum node if it has a body
         if find_child_by_kind(enum_spec, "enumerator_list").is_some() {
             let enum_name = find_child_by_kind(enum_spec, "type_identifier")
-                .map_or_else(|| typedef_name.clone(), |n| state.node_text(n));
+                .and_then(|n| Self::name_text(state, n))
+                .unwrap_or_else(|| typedef_name.clone());
 
             Self::create_enum_node(state, &enum_name, enum_spec, docstring);
         }
@@ -899,10 +1026,10 @@ impl CExtractor {
         if let Some(func_decl) = Self::find_descendant_by_kind(node, "function_declarator") {
             if let Some(paren_decl) = find_child_by_kind(func_decl, "parenthesized_declarator") {
                 if let Some(ident) = Self::find_descendant_by_kind(paren_decl, "identifier") {
-                    return Some(state.node_text(ident));
+                    return Self::name_text(state, ident);
                 }
                 if let Some(ident) = Self::find_descendant_by_kind(paren_decl, "type_identifier") {
-                    return Some(state.node_text(ident));
+                    return Self::name_text(state, ident);
                 }
             }
         }
@@ -978,7 +1105,7 @@ impl CExtractor {
             loop {
                 let child = cursor.node();
                 if child.kind() == "type_identifier" {
-                    last_type_id = Some(state.node_text(child));
+                    last_type_id = Self::name_text(state, child).or(last_type_id);
                 }
                 if !cursor.goto_next_sibling() {
                     break;
@@ -999,7 +1126,8 @@ impl CExtractor {
             return;
         }
         let name = find_child_by_kind(node, "type_identifier")
-            .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+            .and_then(|n| Self::name_text(state, n))
+            .unwrap_or_else(|| "<anonymous>".to_string());
 
         // Skip anonymous structs that are not inside a typedef
         if name == "<anonymous>" {
@@ -1016,7 +1144,8 @@ impl CExtractor {
             return;
         }
         let name = find_child_by_kind(node, "type_identifier")
-            .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+            .and_then(|n| Self::name_text(state, n))
+            .unwrap_or_else(|| "<anonymous>".to_string());
 
         if name == "<anonymous>" {
             return;
@@ -1032,7 +1161,8 @@ impl CExtractor {
             return;
         }
         let name = find_child_by_kind(node, "type_identifier")
-            .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+            .and_then(|n| Self::name_text(state, n))
+            .unwrap_or_else(|| "<anonymous>".to_string());
 
         if name == "<anonymous>" {
             return;
@@ -1254,7 +1384,8 @@ impl CExtractor {
     /// Extract a preprocessor #define.
     fn visit_preproc_def(state: &mut ExtractionState, node: TsNode<'_>) {
         let name = find_child_by_kind(node, "identifier")
-            .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+            .and_then(|n| Self::name_text(state, n))
+            .unwrap_or_else(|| "<anonymous>".to_string());
 
         let text = state.node_text(node);
         let start_line = node.start_position().row as u32;
@@ -1416,7 +1547,8 @@ impl CExtractor {
         // In C, the field name is a field_identifier child of the field_declaration
         // or inside a field_declarator child.
         let name = Self::find_descendant_by_kind(node, "field_identifier")
-            .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+            .and_then(|n| Self::name_text(state, n))
+            .unwrap_or_else(|| "<anonymous>".to_string());
 
         let text = state.node_text(node);
         let start_line = node.start_position().row as u32;
@@ -1493,7 +1625,8 @@ impl CExtractor {
     /// Extract a single enumerator as an `EnumVariant` node.
     fn extract_single_enumerator(state: &mut ExtractionState, node: TsNode<'_>) {
         let name = find_child_by_kind(node, "identifier")
-            .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+            .and_then(|n| Self::name_text(state, n))
+            .unwrap_or_else(|| "<anonymous>".to_string());
 
         let text = state.node_text(node);
         let start_line = node.start_position().row as u32;

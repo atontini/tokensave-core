@@ -1,7 +1,7 @@
 //! The text the C grammar parses, with tokens blanked that it cannot place.
 //!
 //! The grammar knows neither the preprocessor nor the macros of a project.
-//! Three common patterns make tree-sitter lose more than the token itself:
+//! Two common patterns make tree-sitter lose more than the token itself:
 //!
 //! - A label right before a directive, such as `out:` before `#endif`. The
 //!   grammar wants a statement there. In a long function, error recovery then
@@ -10,8 +10,6 @@
 //! - An annotation macro next to a named return type, such as `noinline foo_t
 //!   f(void)`. The grammar reads a variable `foo_t` of type `noinline`, and
 //!   the function loses its name.
-//! - A macro on a line of its own, such as `__BEGIN_DECLS`. The grammar takes it
-//!   for the type of the next declaration, which then starts there.
 //!
 //! None of these tokens carries a symbol. Each is replaced with as many spaces,
 //! so every offset, line and column still addresses the real file. A macro that
@@ -156,11 +154,6 @@ pub(crate) fn blank_unplaceable_tokens(source: &str) -> Option<String> {
         // A blank line or a comment on its own line ends what came before.
         let gap = std::mem::take(&mut line_breaks);
         if gap >= if is_comment { 1 } else { 2 } {
-            if gap >= 2 {
-                if let Some(span) = lone_macro(bytes, &head) {
-                    blank(bytes, &mut blanked, span);
-                }
-            }
             head.clear();
         }
         if is_comment {
@@ -235,21 +228,6 @@ pub(crate) fn blank_unplaceable_tokens(source: &str) -> Option<String> {
         i += 1;
     }
     blanked.and_then(|out| String::from_utf8(out).ok())
-}
-
-/// A macro on a line of its own, such as `__BEGIN_DECLS`. The grammar would
-/// read it as the type of the next declaration.
-fn lone_macro(bytes: &[u8], head: &[Span]) -> Option<Span> {
-    let &[span] = head else {
-        return None;
-    };
-    let word = &bytes[span.0..span.1];
-    let is_known = TYPE_KEYWORDS.contains(&word)
-        || TAG_KEYWORDS.contains(&word)
-        || SPECIFIERS.contains(&word)
-        || NOT_IN_A_FUNCTION_HEAD.contains(&word);
-    let starts_line = span.0 == 0 || bytes[span.0 - 1] == b'\n';
-    (word != b"*" && starts_line && !is_known).then_some(span)
 }
 
 /// Writes [`PLACEHOLDER`] over the blanked `span`.
@@ -421,10 +399,6 @@ mod tests {
             (
                 "__visible noinline foo_t f(void)\n{\n}",
                 "const     noinline       f(void)\n{\n}",
-            ),
-            (
-                "__BEGIN_DECLS\r\n\r\n/* f */\r\nint f(int a);",
-                "             \r\n\r\n/* f */\r\nint f(int a);",
             ),
             (
                 "noinline\nfoo_t\nf(void)\n{\n}",
