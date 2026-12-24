@@ -12,6 +12,9 @@ use super::{EdgeKind, Node, NodeKind, ReferenceResolver, UnresolvedRef, SELF_TYP
 /// an unknown language is not excluded.
 const LANGUAGES_USABLE_FROM_RUST: [&str; 5] = ["rust", "c", "cpp", "proto", "unknown"];
 
+/// Standard library types that need no import.
+const PRELUDE_TYPES: [&str; 5] = ["Vec", "String", "Box", "Option", "Result"];
+
 /// Every identifier in the `use` declarations of each Rust file.
 ///
 /// Covers grouped, renamed and glob imports without parsing them. An identifier
@@ -83,8 +86,10 @@ impl<'a> ReferenceResolver<'a> {
     ///
     /// `Vec::with_capacity()` never calls `Recorder::with_capacity`. A type
     /// without such a member can still get one from a trait, so the methods
-    /// that a trait declares stay. An alias can stand for any type, so a call
-    /// through one is not narrowed.
+    /// that a trait declares or implements for all types stay. An alias can
+    /// stand for any type, so a call through one is not narrowed. The index
+    /// has no aliases from function bodies and macros, so neither is a call
+    /// through a name of unknown origin.
     pub(super) fn narrow_to_rust_type<'n>(
         &self,
         uref: &UnresolvedRef,
@@ -96,7 +101,10 @@ impl<'a> ReferenceResolver<'a> {
         let Some(name) = path_type(&uref.reference_name) else {
             return candidates;
         };
-        if self.rust_imports.aliases.contains(name) || self.is_rust_type_alias(name) {
+        if !self.is_known_rust_type(uref, name)
+            || self.rust_imports.aliases.contains(name)
+            || self.is_rust_type_alias(name)
+        {
             return candidates;
         }
         let (members, others): (Vec<&Node>, Vec<&Node>) = candidates
@@ -107,8 +115,17 @@ impl<'a> ReferenceResolver<'a> {
         }
         others
             .into_iter()
-            .filter(|node| self.is_trait_member(node))
+            .filter(|node| self.is_available_to_other_types(node))
             .collect()
+    }
+
+    /// Whether the file shows where the type `name` comes from.
+    fn is_known_rust_type(&self, uref: &UnresolvedRef, name: &str) -> bool {
+        PRELUDE_TYPES.contains(&name)
+            || self.is_known_name(name)
+            || self.rust_imports.mentions(&uref.file_path, name)
+            // A written-out path does not start at a local alias.
+            || uref.reference_name.matches("::").count() > 1
     }
 
     fn is_rust_type_alias(&self, name: &str) -> bool {
@@ -119,11 +136,20 @@ impl<'a> ReferenceResolver<'a> {
         })
     }
 
-    fn is_trait_member(&self, node: &Node) -> bool {
+    /// Whether `node` belongs to a trait or to `impl<T> Trait for T`.
+    fn is_available_to_other_types(&self, node: &Node) -> bool {
         node.parent_id
             .as_deref()
             .and_then(|id| self.node_id_cache.get(id))
-            .is_some_and(|parent| parent.kind == NodeKind::Trait)
+            .is_some_and(|parent| match parent.kind {
+                NodeKind::Trait => true,
+                // By convention, a type parameter has a one-letter name.
+                NodeKind::Impl => {
+                    let name = parent.name.trim_start_matches(['&', ' ']);
+                    name.len() == 1 && name.starts_with(char::is_uppercase)
+                }
+                _ => false,
+            })
     }
 
     /// Drops functions that a Rust call cannot name from where it stands.

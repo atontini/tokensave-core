@@ -3345,6 +3345,7 @@ impl<'a> ReferenceResolver<'a> {
                 !template_bare || n.file_path == uref.file_path || is_ruby_template_helper(n)
             })
             .collect();
+        let candidates = self.narrow_to_rust_type(uref, candidates);
 
         let winners = Self::find_best_matches(uref, &candidates, &self.import_index);
         if winners.len() < 2 {

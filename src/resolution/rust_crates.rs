@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 use toml::{Table, Value};
 
@@ -20,22 +21,30 @@ const REVISION: &str = "1";
 const NORMAL_DEPENDENCIES: &str = "dependencies";
 
 /// Dependencies that only the package itself sees, not its dependents.
-const PRIVATE_DEPENDENCIES: [&str; 2] = ["dev-dependencies", "build-dependencies"];
+const PRIVATE_DEPENDENCIES: [&str; 4] = [
+    "dev-dependencies",
+    "dev_dependencies",
+    "build-dependencies",
+    "build_dependencies",
+];
 
-/// Top-level parts of a package that its library and other packages cannot use.
+/// Top-level parts of a package that its library and other packages cannot use,
+/// unless the manifest places the library or a program outside of `src`.
 const PRIVATE_TARGETS: [&str; 4] = ["tests", "benches", "examples", "build.rs"];
 
 /// The packages of a project and which of them can use which.
 ///
 /// Dependencies are followed only through packages of the project. A package
 /// reached through a crate outside the project counts as unreachable. A file
-/// without a readable package manifest is never restricted. A `#[path]`
+/// without a readable package manifest is never restricted, and neither is a
+/// package with a dependency whose name cannot be determined. A `#[path]`
 /// attribute that reaches across these borders is not taken into account.
 #[derive(Debug, Default)]
 pub(crate) struct RustCrates {
     files: HashMap<String, FilePackage>,
-    /// For each package, itself and the packages that it can use.
-    reachable: Vec<HashSet<usize>>,
+    /// For each package, itself and the packages that it can use. `None` when
+    /// they are not known.
+    reachable: Vec<Option<HashSet<usize>>>,
     fingerprint: String,
 }
 
@@ -51,6 +60,9 @@ struct Package {
     name: String,
     normal: BTreeSet<String>,
     private: BTreeSet<String>,
+    /// Whether the name of every dependency is known.
+    is_complete: bool,
+    has_standard_layout: bool,
 }
 
 impl RustCrates {
@@ -83,7 +95,8 @@ impl RustCrates {
                 path.to_string(),
                 FilePackage {
                     package,
-                    is_private_target: PRIVATE_TARGETS.contains(&target),
+                    is_private_target: packages[package].has_standard_layout
+                        && PRIVATE_TARGETS.contains(&target),
                 },
             );
         }
@@ -105,7 +118,10 @@ impl RustCrates {
         if from.package == to.package {
             return !to.is_private_target || from.is_private_target;
         }
-        !to.is_private_target && self.reachable[from.package].contains(&to.package)
+        !to.is_private_target
+            && self.reachable[from.package]
+                .as_ref()
+                .is_none_or(|reachable| reachable.contains(&to.package))
     }
 
     /// Identifies the packages and their dependencies. Empty without packages.
@@ -115,11 +131,16 @@ impl RustCrates {
     }
 }
 
+/// The package names behind the entries of `[workspace.dependencies]`.
+type SharedNames = HashMap<String, String>;
+
 /// The manifests of a project, each read at most once.
 struct Manifests<'p> {
     project_root: &'p Path,
     /// `None` without a manifest, an empty table for an unreadable one.
-    tables: HashMap<String, Option<Table>>,
+    tables: HashMap<String, Option<Rc<Table>>>,
+    /// By directory of the workspace manifest.
+    shared_names: HashMap<String, Rc<SharedNames>>,
 }
 
 impl<'p> Manifests<'p> {
@@ -127,21 +148,23 @@ impl<'p> Manifests<'p> {
         Self {
             project_root,
             tables: HashMap::new(),
+            shared_names: HashMap::new(),
         }
     }
 
-    fn table(&mut self, dir: &str) -> Option<&Table> {
-        if !self.tables.contains_key(dir) {
-            let path = self.project_root.join(dir).join(MANIFEST);
-            let table = path.is_file().then(|| {
-                std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|text| text.parse::<Table>().ok())
-                    .unwrap_or_default()
-            });
-            self.tables.insert(dir.to_string(), table);
+    fn table(&mut self, dir: &str) -> Option<Rc<Table>> {
+        if let Some(table) = self.tables.get(dir) {
+            return table.clone();
         }
-        self.tables.get(dir)?.as_ref()
+        let path = self.project_root.join(dir).join(MANIFEST);
+        let table = path.is_file().then(|| {
+            let table = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.parse::<Table>().ok());
+            Rc::new(table.unwrap_or_default())
+        });
+        self.tables.insert(dir.to_string(), table.clone());
+        table
     }
 
     /// The closest directory with a manifest, from `dir` upwards.
@@ -152,58 +175,103 @@ impl<'p> Manifests<'p> {
     }
 
     fn package(&mut self, dir: &str) -> Option<Package> {
-        let table = self.table(dir)?.clone();
+        let table = self.table(dir)?;
         let name = table.get("package")?.get("name")?.as_str()?;
-        let shared = self.workspace_dependencies(dir);
-        let mut normal = BTreeSet::new();
-        let mut private = BTreeSet::new();
+        let mut package = Package {
+            dir: dir.to_string(),
+            name: normalized(name),
+            normal: BTreeSet::new(),
+            private: BTreeSet::new(),
+            is_complete: true,
+            has_standard_layout: has_standard_layout(&table),
+        };
+        let shared = self.shared_names(dir);
         let targets = table.get("target").and_then(Value::as_table);
         let platforms = targets
             .into_iter()
             .flat_map(|targets| targets.values().filter_map(Value::as_table));
-        for section in std::iter::once(&table).chain(platforms) {
-            add_dependencies(section, NORMAL_DEPENDENCIES, &shared, &mut normal);
-            for kind in PRIVATE_DEPENDENCIES {
-                add_dependencies(section, kind, &shared, &mut private);
+        for section in std::iter::once(&*table).chain(platforms) {
+            let normal = dependency_names(section, NORMAL_DEPENDENCIES, &shared);
+            let private = PRIVATE_DEPENDENCIES
+                .iter()
+                .flat_map(|kind| dependency_names(section, kind, &shared));
+            for (names, found) in [
+                (&mut package.normal, normal),
+                (&mut package.private, private.collect()),
+            ] {
+                for name in found {
+                    match name {
+                        Some(name) => {
+                            names.insert(name);
+                        }
+                        None => package.is_complete = false,
+                    }
+                }
             }
         }
-        Some(Package {
-            dir: dir.to_string(),
-            name: normalized(name),
-            normal,
-            private,
-        })
+        Some(package)
     }
 
     /// `[workspace.dependencies]` of the workspace around `dir`.
-    fn workspace_dependencies(&mut self, dir: &str) -> Table {
-        ancestors(dir)
-            .find_map(|dir| self.table(dir)?.get("workspace").cloned())
-            .and_then(|workspace| workspace.get(NORMAL_DEPENDENCIES)?.as_table().cloned())
-            .unwrap_or_default()
-    }
-}
-
-/// Adds the package names, not the local aliases, of one dependency section.
-fn add_dependencies(table: &Table, section: &str, shared: &Table, names: &mut BTreeSet<String>) {
-    let Some(dependencies) = table.get(section).and_then(Value::as_table) else {
-        return;
-    };
-    for (alias, dependency) in dependencies {
-        let is_shared = dependency.get("workspace").and_then(Value::as_bool) == Some(true);
-        let source = if is_shared {
-            shared.get(alias)
-        } else {
-            Some(dependency)
+    fn shared_names(&mut self, dir: &str) -> Rc<SharedNames> {
+        let root = ancestors(dir).find_map(|dir| {
+            let table = self.table(dir)?;
+            table.contains_key("workspace").then_some((dir, table))
+        });
+        let Some((root, table)) = root else {
+            return Rc::default();
         };
-        let name = source
-            .and_then(|source| source.get("package")?.as_str())
-            .unwrap_or(alias);
-        names.insert(normalized(name));
+        if let Some(names) = self.shared_names.get(root) {
+            return Rc::clone(names);
+        }
+        let dependencies = table["workspace"]
+            .get(NORMAL_DEPENDENCIES)
+            .and_then(Value::as_table);
+        let names: SharedNames = dependencies
+            .into_iter()
+            .flatten()
+            .map(|(alias, dependency)| (alias.clone(), package_name(alias, dependency)))
+            .collect();
+        let names = Rc::new(names);
+        self.shared_names
+            .insert(root.to_string(), Rc::clone(&names));
+        names
     }
 }
 
-fn reachable_packages(packages: &[Package]) -> Vec<HashSet<usize>> {
+/// Whether the library and all programs with an explicit path are in `src`.
+fn has_standard_layout(manifest: &Table) -> bool {
+    let library = manifest.get("lib").into_iter();
+    let programs = manifest.get("bin").and_then(Value::as_array);
+    library
+        .chain(programs.into_iter().flatten())
+        .filter_map(|target| target.get("path")?.as_str())
+        .all(|path| path.trim_start_matches("./").starts_with("src/"))
+}
+
+/// The package names, not the local aliases, of one dependency section. `None`
+/// for a shared dependency that the workspace manifest does not explain.
+fn dependency_names(table: &Table, section: &str, shared: &SharedNames) -> Vec<Option<String>> {
+    let dependencies = table.get(section).and_then(Value::as_table);
+    dependencies
+        .into_iter()
+        .flatten()
+        .map(|(alias, dependency)| {
+            if dependency.get("workspace").and_then(Value::as_bool) == Some(true) {
+                shared.get(alias).cloned()
+            } else {
+                Some(package_name(alias, dependency))
+            }
+        })
+        .collect()
+}
+
+fn package_name(alias: &str, dependency: &Value) -> String {
+    let name = dependency.get("package").and_then(Value::as_str);
+    normalized(name.unwrap_or(alias))
+}
+
+fn reachable_packages(packages: &[Package]) -> Vec<Option<HashSet<usize>>> {
     let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, package) in packages.iter().enumerate() {
         by_name.entry(&package.name).or_default().push(index);
@@ -212,16 +280,18 @@ fn reachable_packages(packages: &[Package]) -> Vec<HashSet<usize>> {
         .iter()
         .enumerate()
         .map(|(index, package)| {
+            let mut is_complete = package.is_complete;
             let mut reachable = HashSet::from([index]);
             let mut pending: Vec<&String> = package.normal.iter().chain(&package.private).collect();
             while let Some(name) = pending.pop() {
                 for &found in by_name.get(name.as_str()).into_iter().flatten() {
                     if reachable.insert(found) {
+                        is_complete &= packages[found].is_complete;
                         pending.extend(&packages[found].normal);
                     }
                 }
             }
-            reachable
+            is_complete.then_some(reachable)
         })
         .collect()
 }
@@ -234,8 +304,13 @@ fn fingerprint(packages: &[Package]) -> String {
         .iter()
         .map(|package| {
             format!(
-                "{}|{}|{:?}|{:?}",
-                package.dir, package.name, package.normal, package.private
+                "{}|{}|{:?}|{:?}|{}|{}",
+                package.dir,
+                package.name,
+                package.normal,
+                package.private,
+                package.is_complete,
+                package.has_standard_layout
             )
         })
         .collect();

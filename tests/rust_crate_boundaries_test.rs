@@ -129,6 +129,7 @@ async fn dependencies_keep_their_links() {
         "[dependencies.my-b]\npath = \"../b\"\n",
         "[dev-dependencies]\nmy-b = \"1\"\n",
         "[build-dependencies]\nmy-b = \"1\"\n",
+        "[dev_dependencies]\nmy-b = \"1\"\n",
         "[target.'cfg(unix)'.dependencies]\nmy-b = \"1\"\n",
     ];
     for dependency in direct {
@@ -288,7 +289,7 @@ async fn an_alias_in_another_file_updates_calls_through_it() {
             ("src/recorder.rs", RECORDER),
             (
                 "src/user.rs",
-                "use crate::names::*;\nfn go() { Tape::with_capacity(1); }\n",
+                "use crate::names::Tape;\nfn go() { Tape::with_capacity(1); }\n",
             ),
         ])
         .await;
@@ -332,5 +333,79 @@ async fn a_library_does_not_reach_its_own_test_files() {
     assert_eq!(
         calls(&ts).await,
         edges(&["tests/use_it.rs::check -> tests/support/mod.rs::Recorder::replace_all"])
+    );
+}
+
+/// The index has no items from function bodies and none that a macro creates.
+#[tokio::test]
+async fn aliases_that_are_not_indexed_keep_their_links() {
+    let source =
+        "pub fn renamed() { use crate::recorder::Recorder as Lo; Lo::with_capacity(1); }\n\
+        pub fn alias() { type Lt = crate::recorder::Recorder; Lt::with_capacity(1); }\n\
+        macro_rules! name { ($a:ident, $b:ty) => { pub type $a = $b; } }\n\
+        name!(Made, crate::recorder::Recorder);\n\
+        pub fn from_macro() { Made::with_capacity(1); }\n";
+    let (_dir, ts) = indexed(&[
+        ("Cargo.toml", &manifest("a", "")),
+        ("src/lib.rs", source),
+        ("src/recorder.rs", RECORDER),
+    ])
+    .await;
+    assert_eq!(
+        calls(&ts).await,
+        edges(&[
+            "src/lib.rs::renamed -> src/recorder.rs::Recorder::with_capacity",
+            "src/lib.rs::alias -> src/recorder.rs::Recorder::with_capacity",
+            "src/lib.rs::from_macro -> src/recorder.rs::Recorder::with_capacity",
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_method_implemented_for_every_type_keeps_its_link() {
+    let source = "pub struct Loc;\n\
+        impl<T: Clone> outside::FromAny for T { fn from_any(_n: u8) {} }\n\
+        pub fn go() { Loc::from_any(1); }\n";
+    let (_dir, ts) = indexed(&[("Cargo.toml", &manifest("a", "")), ("src/lib.rs", source)]).await;
+    assert_eq!(
+        calls(&ts).await,
+        edges(&["src/lib.rs::go -> src/lib.rs::T::from_any"])
+    );
+}
+
+/// The workspace manifest is above the project, or in a sibling folder.
+#[tokio::test]
+async fn a_shared_dependency_without_its_manifest_restricts_nothing() {
+    let shared = "[dependencies]\nshared.workspace = true\n";
+    for a in [
+        manifest("a", shared),
+        manifest("a", &format!("workspace = \"../root\"\n{shared}")),
+    ] {
+        let (_dir, ts) = indexed(&[
+            ("a/Cargo.toml", &a),
+            ("a/src/lib.rs", USES_RECORDER_NAMES),
+            ("b/Cargo.toml", &manifest("my-b", "")),
+            ("b/src/lib.rs", RECORDER),
+        ])
+        .await;
+        assert_eq!(
+            calls(&ts).await,
+            edges(&["a/src/lib.rs::text -> b/src/lib.rs::Recorder::replace_all"]),
+            "{a}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_library_outside_of_src_can_use_every_folder() {
+    let (_dir, ts) = indexed(&[
+        ("Cargo.toml", &manifest("a", "[lib]\npath = \"lib.rs\"\n")),
+        ("lib.rs", &format!("mod examples;\n{USES_RECORDER_NAMES}")),
+        ("examples/mod.rs", RECORDER),
+    ])
+    .await;
+    assert_eq!(
+        calls(&ts).await,
+        edges(&["lib.rs::text -> examples/mod.rs::Recorder::replace_all"])
     );
 }
