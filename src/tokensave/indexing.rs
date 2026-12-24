@@ -2082,12 +2082,15 @@ impl TokenSave {
                     .get(path)
                     .is_some_and(|record| record.kind == FileKind::Code)
         };
-        let backfill_c = self
-            .db
-            .get_metadata(C_EXTRACTION_METADATA)
-            .await?
-            .as_deref()
-            != Some(C_EXTRACTION_REVISION);
+        // The automatic sync after a branch switch has a limit of files, which
+        // unchanged ones must not use up. The next full sync refreshes them.
+        let backfill_c = !branch_transition
+            && self
+                .db
+                .get_metadata(C_EXTRACTION_METADATA)
+                .await?
+                .as_deref()
+                != Some(C_EXTRACTION_REVISION);
         let legacy_c = |path: &str| {
             backfill_c
                 && self

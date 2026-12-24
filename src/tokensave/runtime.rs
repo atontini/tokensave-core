@@ -706,6 +706,38 @@ mod tests {
         assert_eq!(lease.graph().unwrap().active_branch(), Some("large-change"));
     }
 
+    /// The one-time extraction of C files (#134) is left to the next full sync.
+    #[tokio::test]
+    async fn unchanged_c_files_do_not_count_toward_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let initial = project(tmp.path()).await;
+        for file in ["one.c", "two.c", "three.c"] {
+            std::fs::write(tmp.path().join(file), "int f(int a) { return a; }\n").unwrap();
+        }
+        git(tmp.path(), &["add", "."]);
+        git(tmp.path(), &["commit", "-m", "c files"]);
+        initial.sync().await.unwrap();
+        // An index from before the revision existed.
+        let conn = initial.db.conn();
+        let age = "DELETE FROM metadata WHERE key = 'c_extraction_revision'";
+        conn.execute(age, ()).await.unwrap();
+        let mut config = load_config(tmp.path()).unwrap();
+        config.max_auto_sync_files = 1;
+        save_config(tmp.path(), &config).unwrap();
+
+        switch_to_feature(tmp.path());
+        let runtime = BranchRuntime::isolated();
+        let lease = runtime.lease(&initial).await.unwrap();
+        assert!(lease.is_switched());
+        drop(lease);
+
+        let feature = open_isolated(tmp.path()).await;
+        assert_eq!(feature.active_branch(), Some("feature"));
+        let mut refreshed = feature.sync().await.unwrap().modified_paths;
+        refreshed.sort();
+        assert_eq!(refreshed, ["one.c", "three.c", "two.c"]);
+    }
+
     #[tokio::test]
     async fn a_switched_context_past_the_limit_is_served_with_a_warning() {
         let tmp = tempfile::tempdir().unwrap();
