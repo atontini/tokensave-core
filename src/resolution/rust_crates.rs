@@ -22,14 +22,15 @@ const NORMAL_DEPENDENCIES: &str = "dependencies";
 /// Dependencies that only the package itself sees, not its dependents.
 const PRIVATE_DEPENDENCIES: [&str; 2] = ["dev-dependencies", "build-dependencies"];
 
-/// Top-level parts of a package that no other package can use.
+/// Top-level parts of a package that its library and other packages cannot use.
 const PRIVATE_TARGETS: [&str; 4] = ["tests", "benches", "examples", "build.rs"];
 
 /// The packages of a project and which of them can use which.
 ///
 /// Dependencies are followed only through packages of the project. A package
 /// reached through a crate outside the project counts as unreachable. A file
-/// without a readable package manifest is never restricted.
+/// without a readable package manifest is never restricted. A `#[path]`
+/// attribute that reaches across these borders is not taken into account.
 #[derive(Debug, Default)]
 pub(crate) struct RustCrates {
     files: HashMap<String, FilePackage>,
@@ -95,14 +96,16 @@ impl RustCrates {
 
     /// Whether code in the file `from` can use an item declared in `to`.
     pub(crate) fn can_reach(&self, from: &str, to: &str) -> bool {
-        if from == to || self.reachable.len() < 2 {
+        if from == to || self.reachable.is_empty() {
             return true;
         }
         let (Some(from), Some(to)) = (self.files.get(from), self.files.get(to)) else {
             return true;
         };
-        from.package == to.package
-            || (!to.is_private_target && self.reachable[from.package].contains(&to.package))
+        if from.package == to.package {
+            return !to.is_private_target || from.is_private_target;
+        }
+        !to.is_private_target && self.reachable[from.package].contains(&to.package)
     }
 
     /// Identifies the packages and their dependencies. Empty without packages.

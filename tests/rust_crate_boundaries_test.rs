@@ -316,3 +316,21 @@ async fn a_call_never_reaches_a_scripting_language() {
     .await;
     assert_eq!(calls(&ts).await, edges(&[]));
 }
+
+#[tokio::test]
+async fn a_library_does_not_reach_its_own_test_files() {
+    let (_dir, ts) = indexed(&[
+        ("Cargo.toml", &manifest("a", "")),
+        ("src/lib.rs", USES_RECORDER_NAMES),
+        ("tests/support/mod.rs", RECORDER),
+        (
+            "tests/use_it.rs",
+            "mod support;\nfn check(p: Other) { p.replace_all() }\n",
+        ),
+    ])
+    .await;
+    assert_eq!(
+        calls(&ts).await,
+        edges(&["tests/use_it.rs::check -> tests/support/mod.rs::Recorder::replace_all"])
+    );
+}
