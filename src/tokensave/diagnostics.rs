@@ -87,7 +87,7 @@ impl TokenSave {
         }) {
             return Ok(None);
         }
-        let Some(mut tracked) = list_git_tracked_files(&self.project_root) else {
+        let Some(mut tracked) = list_git_tracked_files(&self.project_root, &self.config) else {
             return Ok(None);
         };
         tracked.sort_unstable();

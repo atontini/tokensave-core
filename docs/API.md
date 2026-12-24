@@ -184,8 +184,9 @@ and the repository’s ignore rules continue to apply.
 The scan enters checked-out submodules with a `.git` pointer file. For their
 files, Core reads the Git index of the submodule itself, also for nested ones.
 Files a submodule tracks under those patterns are therefore indexed with the
-parent, and so is a whole submodule at a path such as `vendor/library`. Add an
-explicit exclusion, for example `**/vendor/**`, to keep such files out. An
+parent. A submodule that is itself in such a folder, for example at
+`vendor/library`, stays out as a whole. As in Git, the parent's `.gitignore`
+does not apply to the tracked files in these folders of a submodule. An
 unreadable submodule index leaves the built-in exclusions in place for that
 submodule only.
 

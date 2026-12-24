@@ -8,11 +8,15 @@
 //! lists nested checkouts that the scan does not enter, and Git before 2.11
 //! does not have it. So each submodule is asked on its own.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+
+use crate::config::path_exclusion;
+use crate::config::TokenSaveConfig;
 
 /// Mode of a submodule entry in the output of `git ls-files --stage`.
 const GITLINK_MODE: &str = "160000";
@@ -33,83 +37,122 @@ struct IndexEntry {
     is_gitlink: bool,
 }
 
+/// The Git indexes read for one batch of files, by checkout. Each value says
+/// for a path whether its entry is a gitlink. `None` is an unreadable index.
+#[derive(Default)]
+pub(super) struct GitIndexes(HashMap<PathBuf, Option<HashMap<String, bool>>>);
+
+impl GitIndexes {
+    /// Whether the entry of `path` is a gitlink, or `None` without an entry.
+    fn is_gitlink(&mut self, checkout: &Path, path: &str, in_submodule: bool) -> Option<bool> {
+        if !self.0.contains_key(checkout) {
+            let index = index_entries(checkout, in_submodule).map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|entry| (entry.path, entry.is_gitlink))
+                    .collect()
+            });
+            self.0.insert(checkout.to_path_buf(), index);
+        }
+        self.0.get(checkout)?.as_ref()?.get(path).copied()
+    }
+}
+
 /// Every file Git tracks for the project, as forward-slashed paths relative to
 /// `project_root`. Files of submodules take the place of the submodule's
 /// entry, at any depth.
 ///
 /// `None` when the project is not a git repository, git is unavailable, or the
 /// command fails — every caller treats that as "cannot tell" and stays silent
-/// rather than reporting an empty answer as a complete one. A submodule that
-/// is not checked out, is a nested checkout that the scan does not enter, or
-/// cannot be read keeps its own entry and does not affect the other files.
+/// rather than reporting an empty answer as a complete one. A submodule keeps
+/// its own entry and does not affect the other files when it is not checked
+/// out, is a nested checkout that the scan does not enter, is itself in an
+/// excluded folder, or cannot be read.
 ///
 /// Note that these are *index* entries: a path here may not exist on disk
 /// (sparse checkout, a staged deletion), so callers that care check.
-pub(crate) fn list_git_tracked_files(project_root: &Path) -> Option<Vec<String>> {
-    let entries = index_entries(project_root, None, false)?;
-    let mut files = Vec::with_capacity(entries.len());
-    let mut visited = HashSet::new();
-    collect_files(project_root, "", entries, &mut visited, &mut files);
-    Some(files)
+pub(crate) fn list_git_tracked_files(
+    project_root: &Path,
+    config: &TokenSaveConfig,
+) -> Option<Vec<String>> {
+    let entries = index_entries(project_root, false)?;
+    let mut listing = Listing {
+        config,
+        visited: HashSet::new(),
+        files: Vec::with_capacity(entries.len()),
+    };
+    listing.add(project_root, "", entries);
+    Some(listing.files)
 }
 
 /// Whether Git tracks the file `rel`, by the rules of
-/// [`list_git_tracked_files`]. Asks only the indexes on the way to the file.
-pub(super) fn is_git_tracked_file(project_root: &Path, rel: &str) -> bool {
+/// [`list_git_tracked_files`]. Reads only the indexes on the way to the file,
+/// each one once per `indexes`.
+pub(super) fn is_git_tracked_file(
+    project_root: &Path,
+    config: &TokenSaveConfig,
+    rel: &str,
+    indexes: &mut GitIndexes,
+) -> bool {
     let mut checkout = project_root.to_path_buf();
     let mut in_submodule = false;
     // Start of the part of `rel` that is relative to `checkout`.
     let mut start = 0;
     for (end, _) in rel.match_indices('/') {
         let dir = project_root.join(&rel[..end]);
-        if !is_submodule_checkout(&dir) {
+        // Git leaves the pointer file behind when it checks out a branch that
+        // tracks the same files itself, so the enclosing index decides.
+        if !is_submodule_checkout(&dir)
+            || indexes.is_gitlink(&checkout, &rel[start..end], in_submodule) != Some(true)
+        {
             continue;
         }
-        if !index_holds(&checkout, &rel[start..end], in_submodule, true) {
+        if is_in_excluded_folder(&rel[..end], config) {
             return false;
         }
         checkout = dir;
         in_submodule = true;
         start = end + 1;
     }
-    index_holds(&checkout, &rel[start..], in_submodule, false)
+    indexes.is_gitlink(&checkout, &rel[start..], in_submodule) == Some(false)
 }
 
-fn index_holds(checkout: &Path, path: &str, in_submodule: bool, gitlink: bool) -> bool {
-    index_entries(checkout, Some(path), in_submodule).is_some_and(|entries| {
-        entries
-            .iter()
-            .any(|entry| entry.path == path && entry.is_gitlink == gitlink)
-    })
+/// Whether the scan leaves out the submodule at `path` (relative to the
+/// project). The exception for tracked files covers files in the excluded
+/// folders of a scanned checkout. It does not add whole submodules.
+fn is_in_excluded_folder(path: &str, config: &TokenSaveConfig) -> bool {
+    path_exclusion(&format!("{path}/_"), config, false).is_some()
 }
 
-fn collect_files(
-    checkout: &Path,
-    prefix: &str,
-    entries: Vec<IndexEntry>,
-    visited: &mut HashSet<PathBuf>,
-    files: &mut Vec<String>,
-) {
-    for entry in entries {
-        let path = format!("{prefix}{}", entry.path);
-        if entry.is_gitlink {
-            let dir = checkout.join(&entry.path);
-            if let Some(entries) = submodule_entries(&dir, visited) {
-                collect_files(&dir, &format!("{path}/"), entries, visited, files);
-                continue;
+struct Listing<'a> {
+    config: &'a TokenSaveConfig,
+    /// Submodules entered so far. Symbolic links could otherwise lead back to
+    /// one that contains the current one.
+    visited: HashSet<PathBuf>,
+    files: Vec<String>,
+}
+
+impl Listing<'_> {
+    fn add(&mut self, checkout: &Path, prefix: &str, entries: Vec<IndexEntry>) {
+        for entry in entries {
+            let path = format!("{prefix}{}", entry.path);
+            if entry.is_gitlink && !is_in_excluded_folder(&path, self.config) {
+                let dir = checkout.join(&entry.path);
+                if let Some(entries) = self.submodule_entries(&dir) {
+                    self.add(&dir, &format!("{path}/"), entries);
+                    continue;
+                }
             }
+            self.files.push(path);
         }
-        files.push(path);
     }
-}
 
-/// The index of the submodule at `dir`, once per checkout: symbolic links
-/// could otherwise lead back to one that contains `dir`.
-fn submodule_entries(dir: &Path, visited: &mut HashSet<PathBuf>) -> Option<Vec<IndexEntry>> {
-    if !is_submodule_checkout(dir) || !visited.insert(dir.canonicalize().ok()?) {
-        return None;
+    fn submodule_entries(&mut self, dir: &Path) -> Option<Vec<IndexEntry>> {
+        if !is_submodule_checkout(dir) || !self.visited.insert(dir.canonicalize().ok()?) {
+            return None;
+        }
+        index_entries(dir, true)
     }
-    index_entries(dir, None, true)
 }
 
 /// Whether `dir` is a checkout that the parent scan enters. Without this
@@ -120,12 +163,8 @@ fn is_submodule_checkout(dir: &Path) -> bool {
         && !crate::config::is_nested_checkout_root(dir)
 }
 
-/// The entries of the Git index at `checkout`, or only those for `path`.
-fn index_entries(
-    checkout: &Path,
-    path: Option<&str>,
-    in_submodule: bool,
-) -> Option<Vec<IndexEntry>> {
+/// The entries of the Git index at `checkout`.
+fn index_entries(checkout: &Path, in_submodule: bool) -> Option<Vec<IndexEntry>> {
     let mut command = Command::new("git");
     command
         .stdin(Stdio::null())
@@ -133,10 +172,7 @@ fn index_entries(
         .arg("-C")
         .arg(checkout)
         // -z: NUL-separated output, no C-quoting of non-ASCII paths.
-        .args(["--literal-pathspecs", "ls-files", "--stage", "-z"]);
-    if let Some(path) = path {
-        command.args(["--", path]);
-    }
+        .args(["ls-files", "--stage", "-z"]);
     if in_submodule {
         for name in REPOSITORY_VARIABLES {
             command.env_remove(name);

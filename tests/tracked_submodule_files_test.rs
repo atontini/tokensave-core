@@ -4,7 +4,6 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use tokensave_core::config::{load_config, save_config};
 use tokensave_core::tokensave::TokenSave;
 
 fn git(root: &Path, args: &[&str]) {
@@ -20,6 +19,11 @@ fn git(root: &Path, args: &[&str]) {
             "commit.gpgsign=false",
             "-c",
             "protocol.file.allow=always",
+            // Not the hooks and ignore rules of the user.
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.excludesFile=",
         ])
         .args(args)
         .env_remove("GIT_DIR")
@@ -144,30 +148,175 @@ async fn parent_index_holds_tracked_build_files_of_submodules() {
     assert_indexed(&graph, "libs/in ner/src/build/mod.rs", true).await;
 }
 
+/// The exception for tracked files does not add whole submodules that the scan
+/// leaves out.
 #[tokio::test]
-async fn submodules_below_a_vendor_folder_follow_the_tracked_file_rule() {
+async fn submodules_in_excluded_folders_stay_out() {
     let temp = tempfile::tempdir().expect("temp dir");
     let base = temp.path().canonicalize().expect("canonical temp dir");
-    repository(&base.join("dep"), &[("lib.rs", "pub fn dep() {}")]);
-    let outer = base.join("outer");
-    repository(&outer, &[("main.rs", "fn main() {}")]);
+    repository(
+        &base.join("dep"),
+        &[
+            ("lib.rs", "pub fn dep() {}"),
+            ("build/gen.rs", "pub fn dep_build() {}"),
+        ],
+    );
+    let inner = base.join("inner");
+    repository(&inner, &[("vendor/own.rs", "pub fn own() {}")]);
     git(
-        &outer,
+        &inner,
         &["submodule", "--quiet", "add", "../dep", "vendor/dep"],
     );
+    git(&inner, &["commit", "-q", "-m", "add dep"]);
+    let outer = base.join("outer");
+    repository(&outer, &[("vendor/local.rs", "pub fn local() {}")]);
+    for (source, path) in [
+        ("../dep", "vendor/dep"),
+        ("../dep", "build"),
+        ("../inner", "inner"),
+    ] {
+        git(&outer, &["submodule", "--quiet", "add", source, path]);
+    }
+    git(
+        &outer,
+        &["submodule", "--quiet", "update", "--init", "--recursive"],
+    );
+    assert!(outer.join("inner/vendor/dep/lib.rs").is_file());
 
     let graph = TokenSave::init(&outer).await.expect("init");
     graph.index_all().await.expect("index");
-    assert_indexed(&graph, "vendor/dep/lib.rs", true).await;
-    drop(graph);
+    assert_indexed(&graph, "vendor/local.rs", true).await;
+    assert_indexed(&graph, "inner/vendor/own.rs", true).await;
+    let outside = [
+        "vendor/dep/lib.rs",
+        "vendor/dep/build/gen.rs",
+        "build/lib.rs",
+        "build/build/gen.rs",
+        "inner/vendor/dep/lib.rs",
+    ]
+    .map(str::to_string);
+    for path in &outside {
+        assert_indexed(&graph, path, false).await;
+    }
+    assert!(graph.check_file_staleness(&outside).await.is_empty());
+    let watched = graph
+        .watch_directories(&outer, 100)
+        .expect("few directories");
+    assert!(!watched.contains(&outer.join("vendor/dep")), "{watched:?}");
+}
 
-    let mut config = load_config(&outer).expect("config");
-    config.exclude.push("**/vendor/**".into());
-    save_config(&outer, &config).expect("save config");
-    let graph = TokenSave::open(&outer).await.expect("open");
-    graph.sync().await.expect("sync");
-    assert_indexed(&graph, "vendor/dep/lib.rs", false).await;
-    assert_indexed(&graph, "main.rs", true).await;
+/// Git leaves `lib/.git` behind when it switches from a branch where `lib` is a
+/// submodule to one that tracks the files itself.
+#[tokio::test]
+async fn a_leftover_pointer_file_does_not_hide_tracked_files() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let base = temp.path().canonicalize().expect("canonical temp dir");
+    let source = [("src/build/m.rs", "pub fn m() {}")];
+    repository(&base.join("lib"), &source);
+    let outer = base.join("outer");
+    repository(&outer, &[("lib/src/build/m.rs", "pub fn m() {}")]);
+    git(&outer, &["branch", "regular"]);
+    git(&outer, &["rm", "-q", "-r", "lib"]);
+    git(&outer, &["submodule", "--quiet", "add", "../lib", "lib"]);
+    git(&outer, &["commit", "-q", "-m", "lib as a submodule"]);
+    git(&outer, &["checkout", "-q", "-f", "regular"]);
+    assert!(outer.join("lib/.git").is_file(), "Git keeps the pointer");
+
+    let graph = TokenSave::init(&outer).await.expect("init");
+    graph.index_all().await.expect("index");
+    let path = "lib/src/build/m.rs".to_string();
+    assert_indexed(&graph, &path, true).await;
+    assert!(graph
+        .check_file_staleness(std::slice::from_ref(&path))
+        .await
+        .is_empty());
+    write(&outer, &path, "pub fn renamed() {}");
+    graph
+        .sync_if_stale(std::slice::from_ref(&path))
+        .await
+        .expect("targeted sync");
+    assert_indexed(&graph, &path, true).await;
+}
+
+/// The project is a folder inside a linked worktree, and the parent's
+/// `.gitignore` does not reach into the submodule.
+#[tokio::test]
+async fn submodules_of_a_linked_worktree_and_a_project_in_a_subfolder() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let base = temp.path().canonicalize().expect("canonical temp dir");
+    repository(
+        &base.join("dep"),
+        &[
+            ("build/dep.rs", "pub fn dep_build() {}"),
+            ("lib.rs", "pub fn dep() {}"),
+        ],
+    );
+    let outer = base.join("outer");
+    repository(
+        &outer,
+        &[
+            ("app/build/own.rs", "pub fn own_build() {}"),
+            ("other/build/other.rs", "pub fn other() {}"),
+        ],
+    );
+    git(
+        &outer,
+        &["submodule", "--quiet", "add", "../dep", "app/dep"],
+    );
+    write(&outer, ".gitignore", "dep.rs\n");
+    git(&outer, &["add", ".gitignore"]);
+    git(&outer, &["commit", "-q", "-m", "add dep"]);
+    git(&outer, &["worktree", "add", "-q", "../linked"]);
+    let linked = base.join("linked");
+    // The relative URL belongs to the first checkout.
+    git(
+        &linked,
+        &["submodule", "--quiet", "update", "--init", "--recursive"],
+    );
+
+    for root in [outer.join("app"), linked.join("app"), linked.clone()] {
+        let prefix = if root.ends_with("app") { "" } else { "app/" };
+        let graph = TokenSave::init(&root).await.expect("init");
+        graph.index_all().await.expect("index");
+        for path in ["build/own.rs", "dep/lib.rs", "dep/build/dep.rs"] {
+            let path = format!("{prefix}{path}");
+            assert_indexed(&graph, &path, true).await;
+            assert!(graph.check_file_staleness(&[path]).await.is_empty());
+        }
+    }
+}
+
+/// Git hooks run with variables that name the parent repository. The test runs
+/// itself in such an environment.
+#[tokio::test]
+async fn hook_variables_do_not_reach_the_submodule() {
+    const PROJECT: &str = "TOKENSAVE_TEST_HOOK_PROJECT";
+    if let Some(outer) = std::env::var_os(PROJECT) {
+        let graph = TokenSave::init(Path::new(&outer)).await.expect("init");
+        graph.index_all().await.expect("index");
+        assert_indexed(&graph, "own/build/own.rs", true).await;
+        let path = "libs/in ner/src/build/mod.rs";
+        assert_indexed(&graph, path, true).await;
+        assert!(graph.check_file_staleness(&[path.into()]).await.is_empty());
+        return;
+    }
+    let temp = tempfile::tempdir().expect("temp dir");
+    let base = temp.path().canonicalize().expect("canonical temp dir");
+    let outer = nested_submodules(&base);
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "hook_variables_do_not_reach_the_submodule"])
+        .env(PROJECT, &outer)
+        .env("GIT_DIR", outer.join(".git"))
+        .env("GIT_WORK_TREE", &outer)
+        .env("GIT_INDEX_FILE", outer.join(".git/index"))
+        .env("GIT_PREFIX", "")
+        .output()
+        .expect("run the test binary");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 /// A submodule that is absent or damaged must not hide the tracked files of

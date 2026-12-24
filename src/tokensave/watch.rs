@@ -6,6 +6,7 @@
 //! reuse the scan walk's own rules, so a path the scan would never index is
 //! never indexed because of a notification.
 use super::indexing::ScanDirPrune;
+use super::tracked_files::GitIndexes;
 use super::{
     get_tokensave_dir, is_excluded, is_excluded_dir, is_included, HashMap, HashSet, Path, PathBuf,
     TokenSave,
@@ -25,6 +26,7 @@ use ignore_scope::IgnoreScope;
 pub struct WatchIgnore {
     listings: HashMap<PathBuf, HashSet<PathBuf>>,
     tracked_listings: HashMap<PathBuf, HashSet<PathBuf>>,
+    pub(super) git_indexes: GitIndexes,
     kqueue: Option<IgnoreScope>,
 }
 

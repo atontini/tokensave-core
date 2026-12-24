@@ -2775,7 +2775,7 @@ impl TokenSave {
         if patterns.is_empty() {
             return Vec::new();
         }
-        let Some(tracked) = list_git_tracked_files(&self.project_root) else {
+        let Some(tracked) = list_git_tracked_files(&self.project_root, &self.config) else {
             return Vec::new();
         };
         let prune = ScanDirPrune::new(self);
@@ -2827,7 +2827,12 @@ impl TokenSave {
             && self.tracked_artifact_in_scope(prune, ignore, rel, path)
             && std::fs::metadata(path)
                 .is_ok_and(|metadata| metadata.len() <= self.config.max_file_size)
-            && is_git_tracked_file(&self.project_root, rel)
+            && is_git_tracked_file(
+                &self.project_root,
+                &self.config,
+                rel,
+                &mut ignore.git_indexes,
+            )
     }
 
     pub(super) fn uses_tracked_artifact_policy(&self, rel: &str) -> bool {
@@ -3158,7 +3163,7 @@ pub fn detect_skipped_hidden_dirs(
     manifest: Option<&crate::project_manifest::CompiledManifest>,
     supported_exts: &[&str],
 ) -> Option<String> {
-    let tracked = list_git_tracked_files(project_root)?;
+    let tracked = list_git_tracked_files(project_root, config)?;
 
     let mut dir_counts: HashMap<String, usize> = HashMap::new();
     // Sibling files share the same verdict, so evaluate the globs once per
@@ -3284,7 +3289,7 @@ impl TokenSave {
         &self,
         indexed: &std::collections::HashSet<&str>,
     ) -> Option<Vec<String>> {
-        let tracked = list_git_tracked_files(&self.project_root)?;
+        let tracked = list_git_tracked_files(&self.project_root, &self.config)?;
         Some(
             tracked
                 .into_iter()
