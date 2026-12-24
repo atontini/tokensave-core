@@ -301,3 +301,18 @@ async fn an_alias_in_another_file_updates_calls_through_it() {
         assert_eq!(calls(&ts).await, edges(&[]), "{alias}");
     }
 }
+
+/// The Python function is the only candidate left once the crate boundary
+/// excludes the method, and used to win for that reason.
+#[tokio::test]
+async fn a_call_never_reaches_a_scripting_language() {
+    let (_dir, ts) = indexed(&[
+        ("a/Cargo.toml", &manifest("a", "")),
+        ("a/src/lib.rs", USES_RECORDER_NAMES),
+        ("b/Cargo.toml", &manifest("b", "")),
+        ("b/src/lib.rs", RECORDER),
+        ("tools/run.py", "def replace_all():\n    pass\n"),
+    ])
+    .await;
+    assert_eq!(calls(&ts).await, edges(&[]));
+}

@@ -7,6 +7,11 @@
 use super::{lang_from_path, module_name, path_scope, HashMap, HashSet, MAX_SCOPE_OWNER_DEPTH};
 use super::{EdgeKind, Node, NodeKind, ReferenceResolver, UnresolvedRef, SELF_TYPE};
 
+/// Languages whose declarations Rust code can use: C and C++ through a foreign
+/// function interface, and Protocol Buffers through generated types. A file of
+/// an unknown language is not excluded.
+const LANGUAGES_USABLE_FROM_RUST: [&str; 5] = ["rust", "c", "cpp", "proto", "unknown"];
+
 /// Every identifier in the `use` declarations of each Rust file.
 ///
 /// Covers grouped, renamed and glob imports without parsing them. An identifier
@@ -65,6 +70,15 @@ impl<'a> RustImports<'a> {
 }
 
 impl<'a> ReferenceResolver<'a> {
+    /// Whether Rust code at `uref` can name `node` at all: the languages link
+    /// to each other and the caller's crate can use the crate of `node`. True
+    /// for every reference in another language.
+    pub(super) fn is_nameable_from_rust(&self, uref: &UnresolvedRef, node: &Node) -> bool {
+        lang_from_path(&uref.file_path) != "rust"
+            || (LANGUAGES_USABLE_FROM_RUST.contains(&lang_from_path(&node.file_path))
+                && self.rust_crates.can_reach(&uref.file_path, &node.file_path))
+    }
+
     /// Keeps the members of the type that a Rust call names.
     ///
     /// `Vec::with_capacity()` never calls `Recorder::with_capacity`. A type

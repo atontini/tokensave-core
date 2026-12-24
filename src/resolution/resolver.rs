@@ -2778,7 +2778,7 @@ impl<'a> ReferenceResolver<'a> {
             && !is_foreign_private_swift(uref, node)
             && !self.is_foreign_private_csharp_call(uref, node)
             && self.swift_target_visible(&uref.file_path, &node.file_path)
-            && self.rust_crates.can_reach(&uref.file_path, &node.file_path)
+            && self.is_nameable_from_rust(uref, node)
     }
 
     /// Whether binding `uref` to `node` would make a call on another value
@@ -3340,7 +3340,7 @@ impl<'a> ReferenceResolver<'a> {
             .iter()
             .copied()
             .filter(|n| kind_compatible(uref, &n.kind))
-            .filter(|n| self.rust_crates.can_reach(&uref.file_path, &n.file_path))
+            .filter(|n| self.is_nameable_from_rust(uref, n))
             .filter(|n| {
                 !template_bare || n.file_path == uref.file_path || is_ruby_template_helper(n)
             })
