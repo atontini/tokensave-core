@@ -48,11 +48,6 @@ impl CExtractor {
                 return state.build_result(start);
             }
         };
-        // Any change of the text can make error recovery give up elsewhere, so
-        // without a clean result, the original text has a say as well.
-        let original_tree = (parse_text.is_some() && tree.root_node().has_error())
-            .then(|| Self::parse_source(source).ok())
-            .flatten();
 
         // Create the File root node.
         let file_node = Node {
@@ -92,6 +87,14 @@ impl CExtractor {
         // Walk the AST.
         let mut declarations = Declarations::default();
         Self::collect_declarations(&state, tree.root_node(), &mut declarations);
+        // A change of the text can make error recovery give up elsewhere. The
+        // original text then shows what is missing.
+        let original_tree = parse_text
+            .as_deref()
+            .filter(|text| {
+                tree.root_node().has_error() && Self::has_unread_change(&state, &declarations, text)
+            })
+            .and_then(|_| Self::parse_source(source).ok());
         if let Some(original_tree) = &original_tree {
             let mut original = Declarations::default();
             Self::collect_declarations(&state, original_tree.root_node(), &mut original);
@@ -167,8 +170,15 @@ impl CExtractor {
         found: &mut Declarations<'tree>,
     ) {
         let mut after_string = false;
+        let mut after_head_part = false;
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
+            if mem::take(&mut after_head_part)
+                && matches!(child.kind(), "function_definition" | "declaration")
+                && Self::function_declarator(child).is_some()
+            {
+                found.nodes.pop();
+            }
             let previous_string = mem::replace(&mut after_string, child.kind() == "string_literal");
             match child.kind() {
                 // A conditional block carries no symbol itself, but its body does.
@@ -205,6 +215,7 @@ impl CExtractor {
                 | "preproc_def"
                 | "preproc_include" => {
                     found.nodes.push(child);
+                    after_head_part = Self::may_be_head_part(state, child);
                 }
                 _ => {}
             }
@@ -215,6 +226,47 @@ impl CExtractor {
                 found.depth = 0;
             }
         }
+    }
+
+    /// Whether `parse_text` differs from the source outside of the declarations
+    /// that the parser could read.
+    fn has_unread_change(
+        state: &ExtractionState,
+        declarations: &Declarations<'_>,
+        parse_text: &str,
+    ) -> bool {
+        let nodes = &declarations.nodes;
+        let mut read_until = 0;
+        for (index, (byte, original)) in parse_text.bytes().zip(&state.source).enumerate() {
+            if byte == *original || index < read_until {
+                continue;
+            }
+            let next = nodes.partition_point(|node| node.end_byte() <= index);
+            let Some(node) = nodes
+                .get(next)
+                .filter(|node| node.start_byte() <= index && Self::is_intact(state, **node))
+            else {
+                return true;
+            };
+            read_until = node.end_byte();
+        }
+        false
+    }
+
+    /// Whether `node` may be the start of the function after it. Of `API type_t
+    /// CALL f(int a);`, the grammar reads `API type_t` as a variable without its
+    /// semicolon.
+    fn may_be_head_part(state: &ExtractionState, node: TsNode<'_>) -> bool {
+        let last = node.child_count().checked_sub(1);
+        node.kind() == "declaration"
+            && last
+                .and_then(|index| node.child(index as u32))
+                .is_some_and(|semicolon| semicolon.is_missing())
+            && state.source[node.byte_range()].iter().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || byte.is_ascii_whitespace()
+                    || matches!(byte, b'_' | b'*')
+            })
     }
 
     /// Adds to `found` the declarations from the parse of the original text that
@@ -233,12 +285,15 @@ impl CExtractor {
                 found[first..].partition_point(|other| other.start_byte() < node.end_byte());
             let overlap = first..first + count;
             let is_function = node.kind() == "function_definition" && Self::is_intact(state, node);
+            let name = Self::extract_function_name(state, node);
             let has_counterpart = found[overlap.clone()].iter().any(|other| {
-                let is_same = other.start_byte() == node.start_byte()
-                    && (other.kind() == node.kind()
-                        || Self::extract_function_name(state, *other).is_some_and(|name| {
-                            Self::extract_function_name(state, node) == Some(name)
-                        }));
+                // An annotation before the type can start the same function
+                // elsewhere in the two parses.
+                let is_same = if name.is_some() {
+                    Self::extract_function_name(state, *other) == name
+                } else {
+                    other.start_byte() == node.start_byte() && other.kind() == node.kind()
+                };
                 // What is left of the statements of a function is no counterpart.
                 let is_part = is_function
                     && !matches!(other.kind(), "function_definition" | "type_definition")
@@ -262,19 +317,24 @@ impl CExtractor {
         nodes
     }
 
-    /// Whether the parser could read a declaration. In a function, its name and
-    /// parameters count. Between them and the body, the grammar allows old-style
-    /// parameters, and then whole functions with an error can end up there.
+    /// Whether the parser could read a declaration. A function has to have a
+    /// name, and its head must not contain other code. The grammar allows
+    /// old-style parameters before the body, and then whole functions with an
+    /// error can end up there.
     fn is_intact(state: &ExtractionState, node: TsNode<'_>) -> bool {
         if node.kind() != "function_definition" {
             return !node.has_error();
         }
         let mut cursor = node.walk();
-        let is_head_intact = node
-            .children(&mut cursor)
-            .filter(|child| child.kind() == "declaration" || child.kind().ends_with("_declarator"))
-            .all(|child| !child.has_error());
-        is_head_intact && Self::extract_function_name(state, node).is_some()
+        let has_other_code = node.children(&mut cursor).any(|child| {
+            child.has_error()
+                && match child.kind() {
+                    "declaration" => true,
+                    "compound_statement" => false,
+                    _ => state.node_text(child).contains(['{', ';']),
+                }
+        });
+        !has_other_code && Self::extract_function_name(state, node).is_some()
     }
 
     /// The first token of an unread declaration that none of the collected

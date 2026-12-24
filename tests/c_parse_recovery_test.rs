@@ -513,6 +513,63 @@ return a;
     assert!(statics.is_empty(), "{statics:?}");
 }
 
+/// `__force` in the parameters is an error in both parses. With an annotation
+/// before the type, the original text shows the function from there on only.
+#[test]
+fn a_function_with_an_unread_parameter_is_extracted_once() {
+    for (head, signature, end_line) in [
+        (
+            "static __always_inline bool __must_check is_bad(__force const void *ptr)",
+            "static __always_inline bool __must_check is_bad(__force const void *ptr)",
+            3,
+        ),
+        (
+            "static __always_inline bool\n__must_check is_bad(__force const void *ptr)",
+            "static __always_inline bool __must_check is_bad(__force const void *ptr)",
+            4,
+        ),
+        (
+            "static INLINE foo_t PURE is_bad(const char* RESTRICT input, int n)",
+            "static INLINE foo_t PURE is_bad(const char* RESTRICT input, int n)",
+            3,
+        ),
+    ] {
+        let source = format!("{head}\n{{\n\treturn check_value(ptr);\n}}\n");
+        let result = CExtractor::extract_source("linux/err.h", &source);
+        let [_file, function] = result.nodes.as_slice() else {
+            panic!("{head}: {:?}", result.nodes);
+        };
+        assert_eq!(function.name, "is_bad");
+        assert_eq!(function.signature.as_deref(), Some(signature));
+        assert_eq!((function.start_line, function.end_line), (0, end_line));
+        let calls: Vec<_> = result
+            .unresolved_refs
+            .iter()
+            .map(|reference| reference.reference_name.as_str())
+            .collect();
+        assert_eq!(calls, ["check_value"], "{head}");
+    }
+}
+
+/// The grammar reads `API type_t` as a variable without its semicolon.
+#[test]
+fn the_start_of_a_function_is_not_a_variable() {
+    let source = "\
+VKAPI_ATTR VkResult VKAPI_CALL vkCreate(int a);
+XMLPUBFUN xmlChar * XMLCALL xmlCopy(int a);
+
+foo_t limit;
+foo_t *last;
+int later(int a);
+";
+    let result = CExtractor::extract_source("vulkan/core.h", source);
+    assert_eq!(
+        names(&result, NodeKind::Function),
+        ["vkCreate", "xmlCopy", "later"]
+    );
+    assert_eq!(names(&result, NodeKind::Static), ["limit", "last"]);
+}
+
 /// Error recovery invents nodes without any text.
 #[test]
 fn no_symbol_has_an_empty_name() {
