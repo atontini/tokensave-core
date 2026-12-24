@@ -157,6 +157,7 @@ fn declarations_after_an_unreadable_function_are_extracted_and_reported() {
     let source = "\
 static int broken(struct item *item, int count)
 {
+#define STEP 1
 	int local = 0;
 	struct item *other;
 
@@ -187,6 +188,7 @@ static int later(struct item *item)
 ";
     let result = CExtractor::extract_source("lib/broken.c", source);
     assert_eq!(names(&result, NodeKind::Function), ["later"]);
+    assert_eq!(names(&result, NodeKind::PreprocessorDef), ["STEP"]);
     // Not the local variables of the unreadable function.
     assert_eq!(names(&result, NodeKind::Static), ["limit"]);
     assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
@@ -197,11 +199,208 @@ static int later(struct item *item)
     );
 }
 
+/// Signature, start line and docstring as in the source.
+#[test]
+fn annotated_functions_keep_type_start_and_docstring() {
+    let source = "\
+#include <windows.h>
+
+/* entry */
+BOOL WINAPI DllMain(HINSTANCE module, DWORD reason)
+{
+	return TRUE;
+}
+
+u64 notrace clock(void)
+{
+	return 0;
+}
+
+HRESULT
+STDMETHODCALLTYPE
+Release(int a)
+{
+	return 0;
+}
+
+cold int rare(void)
+{
+	return 0;
+}
+";
+    for source in [source.to_string(), source.replace('\n', "\r\n")] {
+        let result = CExtractor::extract_source("win/main.c", &source);
+        let functions: Vec<_> = result
+            .nodes
+            .iter()
+            .filter(|node| node.kind == NodeKind::Function)
+            .map(|node| (node.start_line, node.signature.as_deref().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            functions,
+            [
+                (3, "BOOL WINAPI DllMain(HINSTANCE module, DWORD reason)"),
+                (8, "u64 notrace clock(void)"),
+                (13, "HRESULT STDMETHODCALLTYPE Release(int a)"),
+                (20, "cold int rare(void)"),
+            ]
+        );
+        let main = &result.nodes[2];
+        assert_eq!(main.name, "DllMain", "{:?}", result.nodes);
+        assert_eq!(main.docstring.as_deref(), Some("entry"));
+    }
+}
+
+#[test]
+fn a_macro_on_an_earlier_line_does_not_join_the_next_declaration() {
+    let source = "\
+__BEGIN_DECLS
+
+/* About foo. */
+int foo(void);
+";
+    let result = CExtractor::extract_source("include/foo.h", source);
+    let foo = result
+        .nodes
+        .iter()
+        .find(|node| node.name == "foo")
+        .expect("foo");
+    assert_eq!(foo.signature.as_deref(), Some("int foo(void)"));
+    assert_eq!(foo.start_line, 3);
+    assert_eq!(foo.docstring.as_deref(), Some("About foo."));
+}
+
+/// Without any declaration the parser can place, the whole tree is one error.
+#[test]
+fn an_error_at_the_root_hides_no_function_and_adds_no_local_variable() {
+    let source = "\
+int broken(int a)
+{
+	int local = 0;
+	struct item *other;
+#ifdef A
+	if (a) {
+#else
+	if (!a) {
+#endif
+	while (a) {
+#ifdef B
+	if (a) {
+#else
+	if (!a) {
+#endif
+	local = 1;
+";
+    let result = CExtractor::extract_source("lib/root.c", source);
+    let statics = names(&result, NodeKind::Static);
+    assert!(statics.is_empty(), "{statics:?}");
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|error| error.starts_with("partly indexed")),
+        "{:?}",
+        result.errors
+    );
+}
+
+#[test]
+fn a_linkage_block_is_not_an_unreadable_declaration() {
+    let source = "\
+#ifdef __cplusplus
+extern \"C\"
+{
+#endif
+int first(int a);
+int second(int a);
+";
+    let result = CExtractor::extract_source("include/first.h", source);
+    assert_eq!(names(&result, NodeKind::Function), ["first", "second"]);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+}
+
+#[test]
+fn a_type_with_an_attribute_macro_is_extracted() {
+    let source = "\
+struct aligned {
+	int a;
+} __aligned(8);
+
+struct ops {
+	int (*open)(void);
+} default_ops;
+
+struct result {
+	int a;
+} *make_result(void);
+";
+    let result = CExtractor::extract_source("include/aligned.h", source);
+    assert_eq!(
+        names(&result, NodeKind::Struct),
+        ["aligned", "ops", "result"]
+    );
+    assert_eq!(names(&result, NodeKind::Function), ["make_result"]);
+}
+
+const UNREADABLE: &str = "\
+int broken(int a)
+{
+#ifdef A
+	if (a) {
+#else
+	if (!a) {
+#endif
+		while (a) {
+#ifdef B
+			if (a) {
+#else
+			if (!a) {
+#endif
+			}
+		}
+	}
+}
+
+int later(int a)
+{
+	return a;
+}
+";
+
+#[tokio::test]
+async fn index_and_sync_report_partly_indexed_files() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().canonicalize().expect("canonical temp dir");
+    fs::write(
+        root.join("whole.c"),
+        "int whole(int a)\n{\n\treturn a;\n}\n",
+    )
+    .expect("write");
+    fs::write(root.join("broken.c"), UNREADABLE).expect("write");
+    let graph = TokenSave::init(&root).await.expect("init");
+    let indexed = graph.index_all().await.expect("index");
+    let [(path, reason)] = indexed.partly_indexed.as_slice() else {
+        panic!("{:?}", indexed.partly_indexed);
+    };
+    assert_eq!(path, "broken.c");
+    assert!(reason.contains("near line 2"), "{reason}");
+
+    // A sync reports the files it reads.
+    let unchanged = graph.sync().await.expect("sync");
+    assert!(unchanged.partly_indexed.is_empty());
+    fs::write(root.join("another.c"), UNREADABLE).expect("write");
+    let synced = graph.sync().await.expect("sync");
+    let paths: Vec<_> = synced.partly_indexed.iter().map(|(path, _)| path).collect();
+    assert_eq!(paths, ["another.c"]);
+    assert!(synced.skipped_paths.is_empty());
+}
+
 #[tokio::test]
 async fn an_existing_index_extracts_c_files_again() {
     let temp = tempfile::tempdir().expect("temp dir");
     let root = temp.path().canonicalize().expect("canonical temp dir");
     fs::write(root.join("scan.c"), label_before_endif()).expect("write source");
+    fs::write(root.join("other.rs"), "pub fn other() {}").expect("write source");
     let graph = TokenSave::init(&root).await.expect("init");
     graph.index_all().await.expect("index");
 

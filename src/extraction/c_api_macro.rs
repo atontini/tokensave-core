@@ -384,7 +384,7 @@ pub(super) fn ident_end(bytes: &[u8], start: usize) -> Option<usize> {
     Some(end)
 }
 
-pub(super) fn closing_paren(bytes: &[u8], open: usize) -> Option<usize> {
+fn closing_paren(bytes: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = open;
     while i < bytes.len() {

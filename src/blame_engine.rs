@@ -134,6 +134,7 @@ pub fn log(
             });
             continue;
         };
+        let source = crate::extraction::c_api_macro::source_for_parse(language_key, &source);
         let Some(tree) = parse_file(&source, &lang) else {
             parse_failures.push(ParseFailure {
                 commit: visit.short_sha.clone(),
@@ -838,6 +839,47 @@ mod tests {
     fn compute_target_fingerprint_returns_none_for_unknown_lang() {
         let source = "anything";
         assert!(compute_target_fingerprint(source, "no_such_lang_key", 0, 0).is_none());
+    }
+
+    /// In the raw text, the C grammar reads a variable `foo_t` and no function
+    /// (#134), so the walk has to parse what the extractor parses.
+    #[test]
+    fn log_follows_a_c_function_with_an_annotation_macro() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(root)
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        let source = |last: &str| {
+            let steps = "\tif (step(n) > limit)\n\t\tn = reset(n, limit);\n".repeat(4);
+            format!(
+                "#include <f.h>\n\nstatic noinline foo_t f(int n)\n{{\n{steps}\treturn {last};\n}}\n"
+            )
+        };
+        git(&["init", "-q", "-b", "main"]);
+        for (message, last) in [("c1", "n"), ("c2", "finish(n + 1)")] {
+            std::fs::write(root.join("f.c"), source(last)).unwrap();
+            git(&["add", "f.c"]);
+            git(&["commit", "-q", "-m", message]);
+        }
+
+        let text = source("finish(n + 1)");
+        let target = compute_target_fingerprint(&text, "c", 2, 13).unwrap();
+        let result = log(root, "f.c", 2, 13, "c", &target, &BlameOptions::default()).unwrap();
+        let summaries: Vec<_> = result.events.iter().map(|event| &event.summary).collect();
+        assert_eq!(summaries, ["c1", "c2"]);
     }
 
     #[test]

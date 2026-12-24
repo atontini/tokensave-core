@@ -59,7 +59,7 @@ async fn main() -> tokensave_core::errors::Result<()> {
 | Item | Purpose |
 |---|---|
 | `tokensave::TokenSave::{init, init_with_cpu_usage, open, open_read_only}` | Create or open the engine for one project (runs the DB compatibility preflight and migrations). |
-| `TokenSave::{index_all, index_all_with_progress, sync}` | Full and incremental indexing. Writers serialize on a cross-process sync lock. |
+| `TokenSave::{index_all, index_all_with_progress, sync}` | Full and incremental indexing. Writers serialize on a cross-process sync lock. `IndexResult::partly_indexed` and `SyncResult::partly_indexed` list, as `(path, reason)`, the files read in this run that miss a declaration the parser could not read. They are not stored: a sync does not repeat unchanged files. The debug log has a warning for each. |
 | `TokenSave::tracked_file_skip_report` | Read-only coverage diagnostics for existing Git-tracked files missing from the current checkout's index. |
 | `TokenSave::{search, get_node, get_callers, get_callees, get_impact_radius, get_stats, build_context, build_module_import_graph}` | Queries. All take `&self`; share one handle across concurrent requests. |
 | `tokensave::{try_acquire_sync_lock, acquire_branch_operation_lock, sync_in_progress}` | Coordination with other processes. |

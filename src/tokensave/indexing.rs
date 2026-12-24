@@ -253,6 +253,26 @@ fn report_skipped_extensions<V: Fn(&str)>(skipped: &[(String, usize)], on_verbos
     }
 }
 
+/// Notes in `partly_indexed` and in the debug log what an extractor could not
+/// read in a file that it otherwise extracted.
+fn note_partly_indexed(
+    path: &str,
+    result: &ExtractionResult,
+    partly_indexed: &mut Vec<(String, String)>,
+) {
+    if result.errors.is_empty() {
+        return;
+    }
+    let reason = result.errors.join("; ");
+    event(
+        Level::Warn,
+        "index",
+        "partly_indexed",
+        || serde_json::json!({ "path": path, "reason": &reason }),
+    );
+    partly_indexed.push((path.to_string(), reason));
+}
+
 /// Is `target` the project root itself, or one of the root's ancestors?
 ///
 /// Both arguments must already be canonical. Comparison is component-wise, so
@@ -852,11 +872,13 @@ impl TokenSave {
         let mut all_unresolved = Vec::new();
         let mut file_records = Vec::new();
         let mut body_documents = Vec::new();
+        let mut partly_indexed = Vec::new();
         let mut total_nodes = 0;
 
         let extraction_count = extractions.len();
         for (idx, (file_path, result, hash, size, mtime)) in extractions.into_iter().enumerate() {
             on_file(idx + 1, total, &file_path);
+            note_partly_indexed(&file_path, &result, &mut partly_indexed);
             total_nodes += result.nodes.len();
             if let Ok(source) = sync::read_source_file(&project_root.join(&file_path)) {
                 body_documents.extend(build_executable_body_documents(
@@ -1122,6 +1144,7 @@ impl TokenSave {
             edge_count: total_edges,
             duration_ms,
             skipped_extensions,
+            partly_indexed,
         };
         debug_assert!(
             result.node_count >= result.file_count || result.file_count == 0,
@@ -1752,7 +1775,9 @@ impl TokenSave {
         // Which files and names this sync touched, so resolution can skip the
         // references it provably cannot have changed (#484). The deleted half
         // has to be read before `delete_nodes_by_file` removes the rows.
+        let mut partly_indexed = Vec::new();
         for (file_path, result, hash, size, mtime) in sync_extractions {
+            note_partly_indexed(&file_path, &result, &mut partly_indexed);
             touched.touch_file(&file_path);
             let old_nodes = self.db.touched_nodes_by_file(&file_path).await?;
             ruby_changed |= template_changes_reopenings(&file_path, &old_nodes, &result.nodes);
@@ -2377,6 +2402,7 @@ impl TokenSave {
         let mut total_edges = 0usize;
         let mut queued_edges: Vec<Edge> = Vec::new();
         let mut file_records = Vec::with_capacity(total);
+        let mut partly_indexed = Vec::new();
         let mut body_documents = Vec::new();
         for (idx, (file_path, result, hash, size, mtime)) in
             sync_extractions.into_iter().enumerate()
@@ -2387,6 +2413,7 @@ impl TokenSave {
             // because on a large tree this loop is minutes of work.
             crate::cancel::check_partial("sync")?;
             on_progress(idx + 1, total, &file_path);
+            note_partly_indexed(&file_path, &result, &mut partly_indexed);
 
             total_nodes += result.nodes.len();
             total_edges += result.edges.len();
@@ -2590,6 +2617,7 @@ impl TokenSave {
             skipped_paths: skipped,
             removed_paths: removed,
             skipped_extensions,
+            partly_indexed,
         })
     }
 
