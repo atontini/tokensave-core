@@ -119,6 +119,8 @@ pub fn index_keys(node: &TouchedNode, out: &mut HashSet<String>) {
 pub struct TouchedSet {
     files: HashSet<String>,
     names: HashSet<String>,
+    /// Names introduced by `use ... as name` in the touched nodes.
+    import_aliases: HashSet<String>,
     csharp_changed: bool,
     java_changed: bool,
 }
@@ -148,6 +150,10 @@ impl TouchedSet {
     pub fn touch_nodes<'n>(&mut self, nodes: impl IntoIterator<Item = &'n TouchedNode>) {
         for node in nodes {
             index_keys(node, &mut self.names);
+            if node.kind == NodeKind::Use {
+                let aliases = super::resolver::import_aliases(&node.name);
+                self.import_aliases.extend(aliases.map(str::to_string));
+            }
         }
     }
 
@@ -163,6 +169,10 @@ impl TouchedSet {
     /// re-attempts it.
     /// Dotted XAML bindings may also depend on types that do not appear in
     /// the binding spelling. Re-attempt these when C# files change.
+    ///
+    /// A Rust call such as `Type::method` is matched differently when `Type`
+    /// is an alias, so it is re-attempted when that name or an import alias of
+    /// that name was added or removed (#136).
     ///
     /// A relative JS/TS import (`./hash.js`) resolves to a `File` node, whose
     /// name is its path, so it is re-attempted when any file it may name was
@@ -187,6 +197,10 @@ impl TouchedSet {
                         .unwrap_or(seg);
                     let (seg, _) = super::resolver::split_swift_call_selector(seg);
                     self.names.contains(seg.trim_end_matches("()"))
+                }))
+            || (super::resolver::lang_from_path(file_path) == "rust"
+                && super::resolver::path_type(reference_name).is_some_and(|name| {
+                    self.names.contains(name) || self.import_aliases.contains(name)
                 }))
             || super::relative_module_candidates(
                 file_path,

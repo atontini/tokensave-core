@@ -6,12 +6,15 @@ mod frameworks;
 mod java;
 mod rust_modules;
 
+pub(super) use rust_modules::{import_aliases, path_type};
+
 use super::constants::{
     CONFIDENCE_FLOOR, DIRECTORY_MODULE_STEMS, MAX_SCOPE_OWNER_DEPTH, RELATIVE_PATH_SEGMENTS,
     RUST_EXTERNAL_ROOTS, SAME_FILE_BLOCKLIST_CONFIDENCE, SCORED_MATCH_CONFIDENCE, SELF_RECEIVERS,
     SELF_TYPE, SWIFT_MAX_INHERITANCE_DEPTH, SWIFT_PACKAGE_MANIFEST, SWIFT_SPM_SOURCES_DIR,
     SWIFT_SPM_TESTS_DIR, SWIFT_STDLIB_METHODS, SWIFT_TYPED,
 };
+use super::rust_crates::RustCrates;
 use crate::extraction::is_vue_option_member;
 use crate::extraction::swift_constants::SWIFT_TRAILING_CLOSURE_LABEL;
 use crate::types::{
@@ -858,6 +861,9 @@ pub struct ReferenceResolver<'a> {
     swift_package_roots: HashSet<&'a str>,
     java: java::JavaIndex<'a>,
     rust_imports: rust_modules::RustImports<'a>,
+    /// Which Rust crates of the project can use each other. Without it, every
+    /// crate can use every other.
+    rust_crates: RustCrates,
 }
 
 /// References paired with their position in the slice `resolve_all` was given,
@@ -1015,7 +1021,14 @@ impl<'a> ReferenceResolver<'a> {
             file_nodes,
             java,
             rust_imports,
+            rust_crates: RustCrates::default(),
         }
+    }
+
+    /// Limits Rust references to the crates that the caller's crate can use.
+    pub(crate) fn with_rust_crates(mut self, rust_crates: RustCrates) -> Self {
+        self.rust_crates = rust_crates;
+        self
     }
 
     /// Attempts to resolve a single unresolved reference.
@@ -2765,6 +2778,7 @@ impl<'a> ReferenceResolver<'a> {
             && !is_foreign_private_swift(uref, node)
             && !self.is_foreign_private_csharp_call(uref, node)
             && self.swift_target_visible(&uref.file_path, &node.file_path)
+            && self.is_nameable_from_rust(uref, node)
     }
 
     /// Whether binding `uref` to `node` would make a call on another value
@@ -3014,6 +3028,7 @@ impl<'a> ReferenceResolver<'a> {
                 kind_filtered = in_scope;
             }
         }
+        kind_filtered = self.narrow_to_rust_type(uref, kind_filtered);
         kind_filtered = self.narrow_rust_functions(uref, kind_filtered);
         if kind_filtered.is_empty() {
             return None;
@@ -3325,10 +3340,12 @@ impl<'a> ReferenceResolver<'a> {
             .iter()
             .copied()
             .filter(|n| kind_compatible(uref, &n.kind))
+            .filter(|n| self.is_nameable_from_rust(uref, n))
             .filter(|n| {
                 !template_bare || n.file_path == uref.file_path || is_ruby_template_helper(n)
             })
             .collect();
+        let candidates = self.narrow_to_rust_type(uref, candidates);
 
         let winners = Self::find_best_matches(uref, &candidates, &self.import_index);
         if winners.len() < 2 {
