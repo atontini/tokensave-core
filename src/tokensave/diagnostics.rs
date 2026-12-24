@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use super::indexing::{list_git_tracked_files, ScanDirPrune};
+use super::indexing::ScanDirPrune;
+use super::tracked_files::list_git_tracked_files;
 use super::TokenSave;
 use crate::config::{is_force_included, path_exclusion, PathExclusion};
 use crate::errors::Result;

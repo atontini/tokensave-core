@@ -1,5 +1,7 @@
 //! Full and incremental indexing.
 use super::query::resolve_symbol_for_edit;
+use super::tracked_files::is_git_tracked_file;
+use super::tracked_files::list_git_tracked_files;
 use super::*;
 use crate::debug_log::{event, Level};
 use crate::profile::{IndexPhase, ResolvePhase, SyncPhase};
@@ -2825,19 +2827,7 @@ impl TokenSave {
             && self.tracked_artifact_in_scope(prune, ignore, rel, path)
             && std::fs::metadata(path)
                 .is_ok_and(|metadata| metadata.len() <= self.config.max_file_size)
-            && std::process::Command::new("git")
-                .stdin(std::process::Stdio::null())
-                .arg("-C")
-                .arg(&self.project_root)
-                .args(["--literal-pathspecs", "ls-files", "-z", "--", rel])
-                .output()
-                .is_ok_and(|output| {
-                    output.status.success()
-                        && output
-                            .stdout
-                            .split(|byte| *byte == 0)
-                            .any(|entry| entry == rel.as_bytes())
-                })
+            && is_git_tracked_file(&self.project_root, rel)
     }
 
     pub(super) fn uses_tracked_artifact_policy(&self, rel: &str) -> bool {
@@ -3150,39 +3140,6 @@ impl TokenSave {
                 )
                 .is_some())
     }
-}
-
-/// Every path `git ls-files` reports for the project, as forward-slashed
-/// repository-relative strings.
-///
-/// `None` when the project is not a git repository, git is unavailable, or the
-/// command fails — every caller treats that as "cannot tell" and stays silent
-/// rather than reporting an empty answer as a complete one.
-///
-/// Note that these are *index* entries: a path here may not exist on disk
-/// (sparse checkout, a staged deletion), so callers that care check.
-pub(crate) fn list_git_tracked_files(project_root: &Path) -> Option<Vec<String>> {
-    let output = std::process::Command::new("git")
-        .stdin(std::process::Stdio::null())
-        .arg("-C")
-        .arg(project_root)
-        // -z: NUL-separated output, no C-quoting of non-ASCII paths.
-        .args(["ls-files", "-z"])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_string)
-            .collect(),
-    )
 }
 
 /// Detects git-tracked, indexable files that the hidden-directory filter
