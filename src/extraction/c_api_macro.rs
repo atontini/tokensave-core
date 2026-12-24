@@ -3,10 +3,16 @@
 
 use std::borrow::Cow;
 
+use crate::extraction::c_parse_text::blank_unplaceable_tokens;
+
 /// Re-parsing a file off stored coordinates needs the extractor's bytes, not the file's.
 pub fn source_for_parse<'a>(language_key: &str, source: &'a str) -> Cow<'a, str> {
     match language_key {
-        "c" | "cpp" => blank_declaration_macros(source).map_or(Cow::Borrowed(source), Cow::Owned),
+        "c" => {
+            let source = blank_declaration_macros(source).map_or(Cow::Borrowed(source), Cow::Owned);
+            blank_unplaceable_tokens(&source).map_or(source, Cow::Owned)
+        }
+        "cpp" => blank_declaration_macros(source).map_or(Cow::Borrowed(source), Cow::Owned),
         _ => Cow::Borrowed(source),
     }
 }
@@ -84,7 +90,7 @@ pub(crate) fn blank_declaration_macros(source: &str) -> Option<String> {
     blanked.map(|out| String::from_utf8(out).unwrap_or_else(|_| source.to_string()))
 }
 
-fn blank(bytes: &[u8], blanked: &mut Option<Vec<u8>>, (start, end): (usize, usize)) {
+pub(super) fn blank(bytes: &[u8], blanked: &mut Option<Vec<u8>>, (start, end): (usize, usize)) {
     let out = blanked.get_or_insert_with(|| bytes.to_vec());
     for byte in &mut out[start..end] {
         if *byte != b'\n' && *byte != b'\r' {
@@ -94,7 +100,7 @@ fn blank(bytes: &[u8], blanked: &mut Option<Vec<u8>>, (start, end): (usize, usiz
 }
 
 /// A directive spells its own macros, so `#define UPROPERTY(...)` must survive.
-fn skip_non_code(bytes: &[u8], i: usize) -> Option<usize> {
+pub(super) fn skip_non_code(bytes: &[u8], i: usize) -> Option<usize> {
     match (bytes[i], bytes.get(i + 1)) {
         (b'/', Some(b'/')) => {
             let mut j = i + 2;
@@ -344,7 +350,7 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn skip_space(bytes: &[u8], mut i: usize) -> usize {
+pub(super) fn skip_space(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -363,7 +369,7 @@ fn skip_comment(bytes: &[u8], i: usize) -> Option<usize> {
         .flatten()
 }
 
-fn ident_end(bytes: &[u8], start: usize) -> Option<usize> {
+pub(super) fn ident_end(bytes: &[u8], start: usize) -> Option<usize> {
     if !bytes
         .get(start)
         .copied()
@@ -378,7 +384,7 @@ fn ident_end(bytes: &[u8], start: usize) -> Option<usize> {
     Some(end)
 }
 
-fn closing_paren(bytes: &[u8], open: usize) -> Option<usize> {
+pub(super) fn closing_paren(bytes: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = open;
     while i < bytes.len() {

@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
+use crate::extraction::c_parse_text::blank_unplaceable_tokens;
 use crate::extraction::complexity::{count_complexity, C_COMPLEXITY};
 use crate::extraction::ts_state::{find_child_by_kind, has_child_kind, ExtractionState};
 use crate::types::{
@@ -27,7 +28,9 @@ impl CExtractor {
         let source = blanked.as_deref().unwrap_or(source);
         let mut state = ExtractionState::new(file_path, source);
 
-        let tree = match Self::parse_source(source) {
+        // Names and signatures come from `source`, which keeps these tokens.
+        let parse_text = blank_unplaceable_tokens(source);
+        let tree = match Self::parse_source(parse_text.as_deref().unwrap_or(source)) {
             Ok(tree) => tree,
             Err(msg) => {
                 state.errors.push(msg);
@@ -124,8 +127,56 @@ impl CExtractor {
             // preprocessor, and dropping both is strictly worse.
             "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif"
             | "preproc_elifdef" => Self::visit_children(state, node),
+            "ERROR" => Self::visit_unparsed_range(state, node),
             _ => {
                 // For other node types, skip. Comments are picked up as docstrings.
+            }
+        }
+    }
+
+    /// Extract the declarations in a range that the parser could not place.
+    ///
+    /// When a function defeats error recovery, its head, its statements and
+    /// everything after it, often the rest of the file, end up as children of
+    /// one `ERROR` node. The later declarations are intact there.
+    fn visit_unparsed_range(state: &mut ExtractionState, node: TsNode<'_>) {
+        let mut depth = 0;
+        Self::recover_declarations(state, node, &mut depth);
+        if has_child_kind(node, "{") {
+            state.errors.push(format!(
+                "partly indexed: the C parser could not read a declaration in lines {}-{}",
+                node.start_position().row + 1,
+                node.end_position().row + 1,
+            ));
+        }
+    }
+
+    /// `depth` counts the open braces of declarations that did not parse, to
+    /// tell their local variables from file-level ones. The count is off where
+    /// both arms of an `#if` open a brace. So, as in most C code, only text in
+    /// the first column counts as file-level, and a `}` or a function
+    /// definition there resets the count.
+    fn recover_declarations(state: &mut ExtractionState, node: TsNode<'_>, depth: &mut usize) {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            let in_first_column = child.start_position().column == 0;
+            match child.kind() {
+                "{" => *depth += 1,
+                "}" => *depth = depth.saturating_sub(1),
+                "ERROR" => Self::recover_declarations(state, child, depth),
+                "function_definition"
+                    if in_first_column && Self::extract_function_name(state, child).is_some() =>
+                {
+                    *depth = 0;
+                    Self::visit_node(state, child);
+                }
+                "function_definition" => {}
+                _ if in_first_column && *depth == 0 => Self::visit_node(state, child),
+                _ => {}
+            }
+            let end = child.end_byte();
+            if child.end_position().column == 1 && state.source.get(end - 1..end) == Some(b"}") {
+                *depth = 0;
             }
         }
     }
@@ -421,7 +472,8 @@ impl CExtractor {
             loop {
                 let child = cursor.node();
                 match child.kind() {
-                    "identifier" => return Some(state.node_text(child)),
+                    // Error recovery invents identifiers without a name.
+                    "identifier" if !child.is_missing() => return Some(state.node_text(child)),
                     "pointer_declarator" | "array_declarator" | "parenthesized_declarator" => {
                         if let Some(name) = Self::declarator_identifier(state, child) {
                             return Some(name);

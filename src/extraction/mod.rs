@@ -2,6 +2,7 @@
 mod astro_extractor;
 pub mod c_api_macro;
 mod c_extractor;
+mod c_parse_text;
 mod cpp_extractor;
 mod csharp_extractor;
 mod csharp_overloads;

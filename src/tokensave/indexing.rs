@@ -12,6 +12,9 @@ const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v3";
 // Refresh existing Java rows so bare calls carry overload evidence.
 // Re-extract Java files to mark lambda calls as deferred and record method references as uses.
 const JAVA_CALL_EVIDENCE_REVISION: &str = "6";
+const C_EXTRACTION_METADATA: &str = "c_extraction_revision";
+// Re-extract C files for the functions that a parse error hid (#134).
+const C_EXTRACTION_REVISION: &str = "1";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -1095,6 +1098,9 @@ impl TokenSave {
                 .set_metadata(JAVA_CALL_EVIDENCE_METADATA, JAVA_CALL_EVIDENCE_REVISION)
                 .await?;
         }
+        self.db
+            .set_metadata(C_EXTRACTION_METADATA, C_EXTRACTION_REVISION)
+            .await?;
 
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
@@ -2041,6 +2047,19 @@ impl TokenSave {
                     .get(path)
                     .is_some_and(|record| record.kind == FileKind::Code)
         };
+        let backfill_c = self
+            .db
+            .get_metadata(C_EXTRACTION_METADATA)
+            .await?
+            .as_deref()
+            != Some(C_EXTRACTION_REVISION);
+        let legacy_c = |path: &str| {
+            backfill_c
+                && self
+                    .registry
+                    .extractor_for_file(path)
+                    .is_some_and(|extractor| extractor.language_name() == "C")
+        };
 
         let detection_fingerprint = format!(
             "v2:{:?}:{:?}",
@@ -2081,6 +2100,7 @@ impl TokenSave {
                     if dispatch_changed
                         || branch_transition
                         || legacy_java(path)
+                        || legacy_c(path)
                         || (detection_changed && detection_can_change(path))
                         || record.modified_at != *mtime
                         || record.size != *size
@@ -2155,6 +2175,7 @@ impl TokenSave {
                         && record.content_hash == *new_hash
                         && !(detection_changed && detection_can_change(path))
                         && !legacy_java(path)
+                        && !legacy_c(path)
                     {
                         // mtime changed but content identical (e.g. touch) —
                         // update stored mtime so we skip it next time
@@ -2531,6 +2552,11 @@ impl TokenSave {
         if backfill_java {
             self.db
                 .set_metadata(JAVA_CALL_EVIDENCE_METADATA, JAVA_CALL_EVIDENCE_REVISION)
+                .await?;
+        }
+        if backfill_c {
+            self.db
+                .set_metadata(C_EXTRACTION_METADATA, C_EXTRACTION_REVISION)
                 .await?;
         }
 
