@@ -96,8 +96,16 @@ pub(crate) struct ImportStatement<'a> {
     pub(crate) names: Vec<ImportedName<'a>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many statements this thread has parsed.
+    pub(crate) static PARSED_STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> ImportStatement<'a> {
     pub(crate) fn parse(statement: &'a str) -> Option<Self> {
+        #[cfg(test)]
+        PARSED_STATEMENTS.with(|count| count.set(count.get() + 1));
         let mut words = statement
             .lines()
             .filter_map(|line| line.split('#').next())

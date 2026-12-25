@@ -210,17 +210,19 @@ pub(crate) fn row_to_unresolved_ref(
     Ok(reference)
 }
 
-/// Replaces the name of a C++ call with its spelling in the source, without
-/// the argument count that only the resolver reads.
+/// Replaces a name with its spelling in the source, without what only the
+/// resolver reads: the argument count of a C++ call or the import behind a
+/// Python reference.
 fn remove_call_evidence(reference: &mut UnresolvedRef) {
     let spelling = crate::extraction::cpp_overloads::spelling(&reference.reference_name);
+    let spelling = crate::extraction::python_imports::spelling(spelling);
     if spelling.len() != reference.reference_name.len() {
         reference.reference_name = spelling.to_string();
     }
 }
 
-/// Converts a row to an [`UnresolvedRef`] with the stored name, which for a
-/// C++ call may carry the argument count.
+/// Converts a row to an [`UnresolvedRef`] with the stored name, which may carry
+/// evidence (see [`remove_call_evidence`]).
 fn row_to_raw_unresolved_ref(
     row: &libsql::Row,
 ) -> std::result::Result<UnresolvedRef, libsql::Error> {
