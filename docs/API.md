@@ -97,6 +97,12 @@ provider or database call fails, retry from the stored checkpoint. If another
 caller commits first, the archive returns `StaleCheckpoint` and the next call
 fetches using the current checkpoint.
 
+When applying pages directly, pair `archive.checkpoint(&source).await?` with
+`archive.apply(&source, &checkpoint, &page).await?` for the same provider and
+project. A checkpoint from a different source returns `TokenSaveError::Config`
+without writing the page. Check the source mapping before fetching a new page.
+Retrying the original page with a fresh checkpoint could import the wrong data.
+
 Adapters report confirmed deletions in `deleted_ids`. An issue omitted from a
 page remains in the archive. Older upserts for an existing issue are ignored.
 Adapters handle expiry of their continuation tokens, for example by restarting

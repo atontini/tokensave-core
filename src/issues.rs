@@ -227,12 +227,22 @@ impl IssueArchive {
     }
 
     /// Write a page and advance its checkpoint in a single transaction.
+    ///
+    /// Pass the checkpoint returned by [`Self::checkpoint`] for this exact source.
+    /// A different provider or project returns [`TokenSaveError::Config`] before
+    /// any write. Only a stale checkpoint for the same source is retryable as
+    /// [`ApplyResult::StaleCheckpoint`].
     pub async fn apply(
         &self,
         source: &IssueSource,
         expected: &SyncCheckpoint,
         page: &IssuePage,
     ) -> Result<ApplyResult> {
+        if &expected.source != source {
+            return Err(TokenSaveError::Config {
+                message: "issue checkpoint belongs to a different source; check the provider and project before syncing".into(),
+            });
+        }
         let connection = self.connect()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -433,11 +443,13 @@ mod tests {
         );
 
         for other in [&other_project, &other_provider] {
-            assert_eq!(
-                archive.apply(other, &start, &first).await?,
-                ApplyResult::StaleCheckpoint
-            );
             let checkpoint = archive.checkpoint(other).await?;
+            assert!(matches!(
+                archive.apply(other, &start, &first).await,
+                Err(TokenSaveError::Config { .. })
+            ));
+            assert_eq!(archive.checkpoint(other).await?, checkpoint);
+            assert_eq!(archive.recent(other, 10).await?, Vec::<Issue>::new());
             let separate = complete("separate", vec![issue("42", 30)], vec![]);
             assert!(matches!(
                 archive.apply(other, &checkpoint, &separate).await?,
