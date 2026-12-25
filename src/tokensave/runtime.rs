@@ -911,6 +911,52 @@ mod tests {
         ));
         assert!(branch_meta::load_branch_meta(&get_tokensave_dir(root)).is_some());
     }
+
+    /// The one-time extractions of C++ (#133) and Java files are left to the
+    /// next full sync.
+    #[tokio::test]
+    async fn one_time_extractions_do_not_count_toward_the_limit() {
+        for (files, source, revision) in [
+            (
+                ["one.cpp", "three.cpp", "two.cpp"],
+                "int f(int a) { return a; }\n",
+                "cpp_extraction_revision",
+            ),
+            (
+                ["One.java", "Three.java", "Two.java"],
+                "class A { int f(int a) { return a; } }\n",
+                "java_call_evidence_v3",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let initial = project(tmp.path()).await;
+            for file in files {
+                std::fs::write(tmp.path().join(file), source).unwrap();
+            }
+            git(tmp.path(), &["add", "."]);
+            git(tmp.path(), &["commit", "-m", "files"]);
+            initial.sync().await.unwrap();
+            // An index from before the revision existed.
+            let conn = initial.db.conn();
+            let age = "DELETE FROM metadata WHERE key = ?1";
+            conn.execute(age, [revision]).await.unwrap();
+            let mut config = load_config(tmp.path()).unwrap();
+            config.max_auto_sync_files = 1;
+            save_config(tmp.path(), &config).unwrap();
+
+            switch_to_feature(tmp.path());
+            let runtime = BranchRuntime::isolated();
+            let lease = runtime.lease(&initial).await.unwrap();
+            assert!(lease.is_switched(), "{revision}");
+            drop(lease);
+
+            let feature = open_isolated(tmp.path()).await;
+            assert_eq!(feature.active_branch(), Some("feature"));
+            let mut refreshed = feature.sync().await.unwrap().modified_paths;
+            refreshed.sort();
+            assert_eq!(refreshed, files, "{revision}");
+        }
+    }
 }
 
 #[cfg(test)]
