@@ -435,18 +435,11 @@ impl<'a> ReferenceResolver<'a> {
         let candidates: Vec<Candidate<'a>> =
             in_scope.iter().map(|node| Candidate::new(node)).collect();
         let is_local = |candidate: &Candidate<'_>| candidate.node.file_path == uref.file_path;
-        // A header belongs to the caller's file when it declares one of the
-        // functions defined there. Only its other declarations are certain to
-        // be visible to the caller.
-        let is_in_related_header = |candidate: &Candidate<'_>| {
-            let path = candidate.node.file_path.as_str();
-            is_header_path(path)
-                && candidates.iter().any(|declared| {
-                    declared.node.file_path == path
-                        && candidates
-                            .iter()
-                            .any(|local| is_local(local) && local.has_same_parameters(declared))
-                })
+        let is_in_own_header = |candidate: &Candidate<'_>| {
+            is_header_path(&candidate.node.file_path)
+                && self
+                    .cpp_includes
+                    .reaches(&uref.file_path, &candidate.node.file_path)
         };
         let accepted: Vec<&Candidate<'a>> = candidates
             .iter()
@@ -458,11 +451,11 @@ impl<'a> ReferenceResolver<'a> {
         for candidate in &accepted {
             let is_visible = !has_local
                 || is_local(candidate)
-                || is_in_related_header(candidate)
+                || is_in_own_header(candidate)
                 // Defined in a third file, and declared in the header.
                 || (!is_local_call
                     && accepted.iter().any(|declared| {
-                        is_in_related_header(declared) && declared.has_same_parameters(candidate)
+                        is_in_own_header(declared) && declared.has_same_parameters(candidate)
                     }));
             if is_visible {
                 visible.push(candidate);
