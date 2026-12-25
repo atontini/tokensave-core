@@ -425,26 +425,26 @@ async fn a_function_near_the_caller_comes_before_an_unrelated_global_one() {
 #[tokio::test]
 async fn a_function_in_an_included_header_comes_before_an_unrelated_one() {
     let base = "#pragma once
-struct Base { void update(int a) {} void update(int a, int b) {} };
+struct Base { void update(int a) {} };
 ";
     let run = "#include \"../base.hpp\"
-struct Derived : Base { void update(); void run(); };
-void Derived::update() {}
+struct Other {
+  void update();
+  void update(int a, int b);
+};
+struct Derived : Base { void run(); };
 void Derived::run() { update(1); }
 ";
-    let unrelated = "void update(int x) {}\n";
     let (_dir, ts) = index(&[
         ("base.hpp", base),
         ("src/run.cpp", run),
-        ("b.cpp", unrelated),
+        ("b.cpp", "void update(int x) {}\n"),
     ])
     .await;
-    // `Derived::update` hides both overloads in C++, so no link is right too.
-    // The unrelated function never is.
-    assert!(calls(&ts)
-        .await
-        .iter()
-        .all(|link| !link.contains("b.cpp") && !link.contains("Derived::update")));
+    assert_eq!(
+        calls(&ts).await,
+        set(&["src/run.cpp:7 Derived::run -> base.hpp:2 Base::update"])
+    );
 }
 
 #[tokio::test]
@@ -457,6 +457,57 @@ async fn unrelated_functions_with_the_same_name_are_a_tie() {
         ),
         ("b.cpp", "void load(int x) {}\n"),
         ("c.cpp", "namespace ns { void load(int x) {} }\n"),
+    ])
+    .await;
+    assert_eq!(calls(&ts).await, set(&[]));
+}
+
+#[tokio::test]
+async fn a_definition_for_each_platform_leaves_the_declaration() {
+    let definition = "#include \"signal.hpp\"
+void Signal::dump(void* context) {}
+";
+    let (_dir, ts) = index(&[
+        (
+            "signal.hpp",
+            "#pragma once
+struct Signal { static void dump(void* context); };
+",
+        ),
+        ("linux.cpp", definition),
+        ("windows.cpp", definition),
+        (
+            "report.cpp",
+            "#include \"signal.hpp\"
+void report(void* context) { Signal::dump(context); }
+",
+        ),
+    ])
+    .await;
+    assert_eq!(
+        calls(&ts).await,
+        set(&["report.cpp:2 report -> signal.hpp:2 Signal::dump"])
+    );
+}
+
+#[tokio::test]
+async fn an_operator_of_an_unknown_class_has_no_link() {
+    let (_dir, ts) = index(&[
+        (
+            "mask.hpp",
+            "#pragma once
+struct Mask { Mask& operator=(const Mask& other) { return *this; } };
+",
+        ),
+        (
+            "pointer.hpp",
+            "#pragma once
+struct Pointer : Shared<int> {
+  using Base = Shared<int>;
+  void set(Pointer& other) { Base::operator=(other); }
+};
+",
+        ),
     ])
     .await;
     assert_eq!(calls(&ts).await, set(&[]));

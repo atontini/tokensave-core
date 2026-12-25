@@ -221,6 +221,10 @@ impl<'a> ReferenceResolver<'a> {
             ..uref.clone()
         };
         let found = self.try_qualified_match(&plain).or_else(|| {
+            // Most classes have operators, so the last segment says nothing.
+            if is_operator_name(name) {
+                return None;
+            }
             self.try_exact_name_match_scoped(
                 &plain,
                 name,
@@ -612,8 +616,20 @@ impl<'a> ReferenceResolver<'a> {
             .copied()
             .filter(|node| !is_private_class || node.file_path == uref.file_path)
             .collect();
-        if reachable.iter().any(|node| is_definition(node)) {
-            reachable.retain(|node| is_definition(node));
+        let mut definitions = reachable.iter().filter(|node| is_definition(node));
+        if let Some(first) = definitions.next() {
+            // With one definition for each platform, only the declaration is
+            // certain.
+            let is_certain = definitions.all(|other| other.file_path == first.file_path)
+                || reachable
+                    .iter()
+                    .any(|node| is_definition(node) && node.file_path == uref.file_path);
+            let has_declaration = reachable.iter().any(|node| !is_definition(node));
+            if is_certain || !has_declaration {
+                reachable.retain(|node| is_definition(node));
+            } else {
+                reachable.retain(|node| !is_definition(node));
+            }
         }
         let mut best: Option<(i64, &'a Node)> = None;
         for node in reachable {
@@ -654,6 +670,12 @@ fn scoped_name(node: &Node) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(name)
     }
+}
+
+/// `operator+` or `operator()`, but no name that only starts alike.
+fn is_operator_name(name: &str) -> bool {
+    name.strip_prefix("operator")
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
 }
 
 /// Whether `node` is a function that only its own source file can call: a
