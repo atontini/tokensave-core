@@ -6,10 +6,32 @@ use std::time::Instant;
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
 use crate::extraction::complexity::{count_complexity, PYTHON_COMPLEXITY};
+use crate::extraction::python_imports;
 use crate::extraction::ts_state::{find_child_by_kind, ExtractionState, PythonClassAttrs};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
+
+/// The type of a receiver, for the `Type::method` references of its calls.
+struct ReceiverType {
+    name: String,
+    /// The type as spelled (`models.Service`) and its position, unless it is
+    /// the enclosing class.
+    spelled: Option<(String, (u32, u32))>,
+}
+
+impl ReceiverType {
+    fn spelled_at(state: &ExtractionState, node: TsNode<'_>) -> Option<Self> {
+        let text = state.node_text(node);
+        let name = PythonExtractor::normalize_type_name(&text)?;
+        let path = text.split(['[', '(', ' ']).next().unwrap_or_default();
+        let start = node.start_position();
+        Some(Self {
+            name,
+            spelled: Some((path.to_string(), (start.row as u32, start.column as u32))),
+        })
+    }
+}
 
 /// Extracts code graph nodes and edges from Python source files using tree-sitter.
 pub struct PythonExtractor;
@@ -71,6 +93,7 @@ impl PythonExtractor {
         Self::visit_children(&mut state, root);
 
         state.node_stack.pop();
+        python_imports::record_import_evidence(&mut state, root);
 
         state.build_result(start)
     }
@@ -110,8 +133,7 @@ impl PythonExtractor {
             }
             "class_definition" => Self::visit_class(state, node),
             "decorated_definition" => Self::visit_decorated_definition(state, node),
-            "import_statement" => Self::visit_import(state, node),
-            "import_from_statement" => Self::visit_import_from(state, node),
+            "import_statement" | "import_from_statement" => Self::visit_import(state, node),
             "expression_statement" => {
                 // Check for module-level assignments that look like constants
                 // (module scope), or first-class value refs in a class-body
@@ -151,8 +173,10 @@ impl PythonExtractor {
             // `raise`, ...) can hold call sites too. Extract them the same
             // way; `extract_call_sites` stops at a nested def, so a function
             // defined inside the block is not indexed here and its body is
-            // not attributed to this scope.
+            // not attributed to this scope. Imports in `try` and
+            // `if TYPE_CHECKING:` blocks bind names like any other.
             _ => {
+                Self::visit_body_imports(state, node);
                 if let Some(scope_id) = state.parent_node_id().map(str::to_string) {
                     Self::extract_call_sites(state, node, &scope_id);
                 }
@@ -298,8 +322,9 @@ impl PythonExtractor {
             loop {
                 let child = cursor.node();
                 match child.kind() {
-                    "import_statement" => Self::visit_import(state, child),
-                    "import_from_statement" => Self::visit_import_from(state, child),
+                    "import_statement" | "import_from_statement" => {
+                        Self::visit_import(state, child);
+                    }
                     "function_definition" | "decorated_definition" | "class_definition" => {}
                     // `if`/`try`/`with` blocks are where conditional and
                     // deferred imports actually live, so the walk has to reach
@@ -518,16 +543,20 @@ impl PythonExtractor {
                     // `@_make()`) is a project-level reference worth an edge;
                     // a dotted one (`@app.route`, `@status.setter`) names a
                     // member of some object and is left alone, since its
-                    // trailing segment would bind to any same-named symbol.
-                    if !name.contains('.') {
-                        state.unresolved_refs.push(UnresolvedRef {
-                            from_node_id: dec_id.clone(),
-                            reference_name: name.clone(),
-                            reference_kind: EdgeKind::Calls,
-                            line: start_line,
-                            column: start_column,
-                            file_path: state.file_path.clone(),
-                        });
+                    // trailing segment would bind to any same-named symbol,
+                    // unless an import shows that the object is a module.
+                    let reference = UnresolvedRef {
+                        from_node_id: dec_id.clone(),
+                        reference_name: name.clone(),
+                        reference_kind: EdgeKind::Calls,
+                        line: start_line,
+                        column: start_column,
+                        file_path: state.file_path.clone(),
+                    };
+                    if name.contains('.') {
+                        state.python_import_sites.add_decorator(reference);
+                    } else {
+                        state.unresolved_refs.push(reference);
                     }
                     // The arguments of a decorator call (`@_register(_build())`)
                     // run at definition time too, whatever the callee is.
@@ -569,124 +598,38 @@ impl PythonExtractor {
         }
     }
 
-    /// Extract an import statement (e.g., `import os`).
+    /// Extract an import statement (e.g., `import os` or `from os.path import
+    /// join as j, exists`), with one Use node for each imported name.
     fn visit_import(state: &mut ExtractionState, node: TsNode<'_>) {
-        // import_statement children include dotted_name nodes.
-        let mut cursor = node.walk();
-        if cursor.goto_first_child() {
-            loop {
-                let child = cursor.node();
-                if child.kind() == "dotted_name" || child.kind() == "aliased_import" {
-                    let import_name = if child.kind() == "aliased_import" {
-                        // aliased_import has a dotted_name child
-                        find_child_by_kind(child, "dotted_name")
-                            .map_or_else(|| state.node_text(child), |n| state.node_text(n))
-                    } else {
-                        state.node_text(child)
-                    };
-                    Self::create_use_node(state, &import_name, node);
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Extract a from-import statement (e.g., `from os.path import join, exists`).
-    fn visit_import_from(state: &mut ExtractionState, node: TsNode<'_>) {
-        // Get the module being imported from.
-        let module_name = find_child_by_kind(node, "dotted_name")
-            .or_else(|| find_child_by_kind(node, "relative_import"))
-            .map(|n| state.node_text(n))
+        state.python_import_sites.add_import(&state.source, node);
+        let module = node
+            .child_by_field_name("module_name")
+            .map(|module| state.node_text(module))
             .unwrap_or_default();
-
-        // Find the imported names in the import list or a single name.
-        // Look for import_prefix children that represent the imported symbols.
-        let mut found_names = false;
-
-        // Check for wildcard import: from X import *
         if find_child_by_kind(node, "wildcard_import").is_some() {
-            let full_name = format!("{module_name}.*");
-            Self::create_use_node(state, &full_name, node);
+            let path = format!("{module}.*");
+            Self::create_use_node(state, &path, node, Some(path.clone()));
             return;
         }
-
-        // Look for individual imported names
         let mut cursor = node.walk();
-        if cursor.goto_first_child() {
-            loop {
-                let child = cursor.node();
-                if child.kind() == "aliased_import" {
-                    // aliased_import has a dotted_name child for the original name
-                    let import_name = find_child_by_kind(child, "dotted_name")
-                        .map_or_else(|| state.node_text(child), |n| state.node_text(n));
-                    let full_name = if module_name.is_empty() {
-                        import_name
-                    } else {
-                        format!("{module_name}.{import_name}")
-                    };
-                    Self::create_use_node(state, &full_name, node);
-                    found_names = true;
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-            }
-        }
-
-        // If we didn't find aliased imports, look for the import list pattern
-        // where names appear as direct identifiers or dotted_names after "import"
-        if !found_names {
-            Self::extract_from_import_names(state, node, &module_name);
+        for name in node.children_by_field_name("name", &mut cursor) {
+            // `name as alias` has the imported name in its own field.
+            let name = name.child_by_field_name("name").unwrap_or(name);
+            let name = state.node_text(name);
+            let path = python_imports::join_module(&module, &name);
+            let reference = python_imports::import_reference(node, &module, &name);
+            Self::create_use_node(state, &path, node, reference);
         }
     }
 
-    /// Extract individual import names from a from-import statement.
-    fn extract_from_import_names(state: &mut ExtractionState, node: TsNode<'_>, module_name: &str) {
-        // In tree-sitter-python, `from X import a, b` has children:
-        // "from", dotted_name, "import", dotted_name, ",", dotted_name
-        // We need to skip past the "import" keyword to find the imported names.
-        let mut cursor = node.walk();
-        let mut past_import_keyword = false;
-        if cursor.goto_first_child() {
-            loop {
-                let child = cursor.node();
-                if child.kind() == "import" {
-                    past_import_keyword = true;
-                } else if past_import_keyword {
-                    match child.kind() {
-                        "dotted_name" => {
-                            let import_name = state.node_text(child);
-                            let full_name = if module_name.is_empty() {
-                                import_name
-                            } else {
-                                format!("{module_name}.{import_name}")
-                            };
-                            Self::create_use_node(state, &full_name, node);
-                        }
-                        "aliased_import" => {
-                            let import_name = find_child_by_kind(child, "dotted_name")
-                                .map_or_else(|| state.node_text(child), |n| state.node_text(n));
-                            let full_name = if module_name.is_empty() {
-                                import_name
-                            } else {
-                                format!("{module_name}.{import_name}")
-                            };
-                            Self::create_use_node(state, &full_name, node);
-                        }
-                        _ => {}
-                    }
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Create a Use node for an import.
-    fn create_use_node(state: &mut ExtractionState, name: &str, node: TsNode<'_>) {
+    /// Creates the node of an imported name, with its `reference` to the
+    /// declaration.
+    fn create_use_node(
+        state: &mut ExtractionState,
+        name: &str,
+        node: TsNode<'_>,
+        reference: Option<String>,
+    ) {
         let start_line = node.start_position().row as u32;
         let end_line = node.end_position().row as u32;
         let start_column = node.start_position().column as u32;
@@ -738,9 +681,12 @@ impl PythonExtractor {
         }
 
         // Unresolved Uses reference.
+        let Some(reference_name) = reference else {
+            return;
+        };
         state.unresolved_refs.push(UnresolvedRef {
             from_node_id: id,
-            reference_name: name.to_string(),
+            reference_name,
             reference_kind: EdgeKind::Uses,
             line: start_line,
             column: start_column,
@@ -842,35 +788,25 @@ impl PythonExtractor {
             if cursor.goto_first_child() {
                 loop {
                     let child = cursor.node();
-                    match child.kind() {
-                        "identifier" => {
-                            let base_name = state.node_text(child);
-                            let line = child.start_position().row as u32;
-                            let column = child.start_position().column as u32;
-                            state.unresolved_refs.push(UnresolvedRef {
-                                from_node_id: class_id.to_string(),
-                                reference_name: base_name,
-                                reference_kind: EdgeKind::Extends,
-                                line,
-                                column,
-                                file_path: state.file_path.clone(),
-                            });
+                    // `Base[T]` extends `Base`.
+                    let base = match child.kind() {
+                        "subscript" => child.child_by_field_name("value").unwrap_or(child),
+                        _ => child,
+                    };
+                    // An attribute is e.g. module.ClassName.
+                    if matches!(base.kind(), "identifier" | "attribute") {
+                        let base_name = state.node_text(base);
+                        if base.id() != child.id() {
+                            state.python_import_sites.add_generic_base(&base_name);
                         }
-                        "attribute" => {
-                            // e.g., module.ClassName
-                            let base_name = state.node_text(child);
-                            let line = child.start_position().row as u32;
-                            let column = child.start_position().column as u32;
-                            state.unresolved_refs.push(UnresolvedRef {
-                                from_node_id: class_id.to_string(),
-                                reference_name: base_name,
-                                reference_kind: EdgeKind::Extends,
-                                line,
-                                column,
-                                file_path: state.file_path.clone(),
-                            });
-                        }
-                        _ => {}
+                        state.unresolved_refs.push(UnresolvedRef {
+                            from_node_id: class_id.to_string(),
+                            reference_name: base_name,
+                            reference_kind: EdgeKind::Extends,
+                            line: base.start_position().row as u32,
+                            column: base.start_position().column as u32,
+                            file_path: state.file_path.clone(),
+                        });
                     }
                     if !cursor.goto_next_sibling() {
                         break;
@@ -1151,11 +1087,12 @@ impl PythonExtractor {
     fn collect_var_types(
         state: &ExtractionState,
         fn_node: TsNode<'_>,
-        self_type: Option<&str>,
-    ) -> std::collections::HashMap<String, String> {
+        self_type: Option<String>,
+    ) -> std::collections::HashMap<String, ReceiverType> {
         let mut map = std::collections::HashMap::new();
-        if let Some(t) = self_type {
-            map.insert("self".to_string(), t.to_string());
+        if let Some(name) = self_type {
+            let spelled = None;
+            map.insert("self".to_string(), ReceiverType { name, spelled });
         }
         if let Some(params) = fn_node.child_by_field_name("parameters") {
             let mut cursor = params.walk();
@@ -1166,8 +1103,8 @@ impl PythonExtractor {
                         // typed_parameter: <identifier> : <type>
                         let ident = p.named_child(0).filter(|n| n.kind() == "identifier");
                         if let (Some(ident), Some(ty)) = (ident, p.child_by_field_name("type")) {
-                            if let Some(tn) = Self::normalize_type_name(&state.node_text(ty)) {
-                                map.insert(state.node_text(ident), tn);
+                            if let Some(ty) = ReceiverType::spelled_at(state, ty) {
+                                map.insert(state.node_text(ident), ty);
                             }
                         }
                     }
@@ -1188,7 +1125,7 @@ impl PythonExtractor {
     fn collect_assignment_types(
         state: &ExtractionState,
         node: TsNode<'_>,
-        map: &mut std::collections::HashMap<String, String>,
+        map: &mut std::collections::HashMap<String, ReceiverType>,
     ) {
         let mut cursor = node.walk();
         if cursor.goto_first_child() {
@@ -1199,7 +1136,7 @@ impl PythonExtractor {
                         if lhs.kind() == "identifier" {
                             let ty = c
                                 .child_by_field_name("type")
-                                .and_then(|t| Self::normalize_type_name(&state.node_text(t)))
+                                .and_then(|t| ReceiverType::spelled_at(state, t))
                                 .or_else(|| {
                                     let rhs = c.child_by_field_name("right")?;
                                     if rhs.kind() != "call" {
@@ -1209,8 +1146,9 @@ impl PythonExtractor {
                                     if callee.kind() != "identifier" {
                                         return None;
                                     }
-                                    let name = state.node_text(callee);
-                                    Self::looks_like_class(&name).then_some(name)
+                                    Self::looks_like_class(&state.node_text(callee))
+                                        .then(|| ReceiverType::spelled_at(state, callee))
+                                        .flatten()
                                 });
                             if let Some(t) = ty {
                                 map.insert(state.node_text(lhs), t);
@@ -1234,7 +1172,7 @@ impl PythonExtractor {
         state: &mut ExtractionState,
         node: TsNode<'_>,
         fn_node_id: &str,
-        var_types: &std::collections::HashMap<String, String>,
+        var_types: &std::collections::HashMap<String, ReceiverType>,
     ) {
         let mut cursor = node.walk();
         if cursor.goto_first_child() {
@@ -1250,9 +1188,16 @@ impl PythonExtractor {
                                 if obj.kind() == "identifier" {
                                     if let Some(ty) = var_types.get(&state.node_text(obj)) {
                                         let method = state.node_text(attr);
+                                        if let Some((path, position)) = &ty.spelled {
+                                            state.python_import_sites.add_typed_call(
+                                                state.unresolved_refs.len(),
+                                                path,
+                                                *position,
+                                            );
+                                        }
                                         state.unresolved_refs.push(UnresolvedRef {
                                             from_node_id: fn_node_id.to_string(),
-                                            reference_name: format!("{ty}::{method}"),
+                                            reference_name: format!("{}::{method}", ty.name),
                                             reference_kind: EdgeKind::Calls,
                                             line: child.start_position().row as u32,
                                             column: child.start_position().column as u32,
@@ -1283,7 +1228,7 @@ impl PythonExtractor {
         fn_node_id: &str,
     ) {
         let self_type = Self::enclosing_class_type(state);
-        let var_types = Self::collect_var_types(state, fn_node, self_type.as_deref());
+        let var_types = Self::collect_var_types(state, fn_node, self_type);
         Self::emit_typed_method_calls(state, body, fn_node_id, &var_types);
     }
 

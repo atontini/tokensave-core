@@ -6,6 +6,7 @@ pub(crate) mod js_specifier;
 mod resolver;
 mod rust_crates;
 mod touched;
+mod touched_python;
 mod variants;
 
 pub use js_specifier::relative_module_candidates;
@@ -16,6 +17,7 @@ pub use resolver::{
 };
 pub(crate) use rust_crates::RustCrates;
 pub use touched::{index_keys_for_test, AmbiguityRefKey, TouchedNode, TouchedSet};
+pub(crate) use touched_python::import_surface;
 pub use variants::{
     emit_variant_edges, propagate_variant_edges, variant_groups_from_candidates,
     CALLABLE_KIND_NAMES,

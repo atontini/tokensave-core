@@ -24,6 +24,9 @@ const JAVA_CALL_EVIDENCE_REVISION: &str = "6";
 const C_EXTRACTION_METADATA: &str = "c_extraction_revision";
 // Re-extract C files for the functions that a parse error hid (#134).
 const C_EXTRACTION_REVISION: &str = "1";
+const PYTHON_IMPORT_METADATA: &str = "python_import_revision";
+// Re-extract Python files for the imports that references go through (#131).
+const PYTHON_IMPORT_REVISION: &str = "1";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -74,6 +77,12 @@ fn is_reopening_source(path: &str) -> bool {
             .iter()
             .any(|e| ext.eq_ignore_ascii_case(e))
     })
+}
+
+fn is_python_source(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext == "py")
 }
 
 /// A `.h` header, which may hold C, C++ or Objective-C.
@@ -1144,6 +1153,9 @@ impl TokenSave {
         self.db
             .set_metadata(C_EXTRACTION_METADATA, C_EXTRACTION_REVISION)
             .await?;
+        self.db
+            .set_metadata(PYTHON_IMPORT_METADATA, PYTHON_IMPORT_REVISION)
+            .await?;
 
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
@@ -1209,8 +1221,9 @@ impl TokenSave {
     }
 
     /// Records whether re-extracting (or removing, with no `new_nodes`) a Java
-    /// file changed the declarations Java call resolution reads. Must run
-    /// before the file's stored nodes are deleted.
+    /// file changed the declarations Java call resolution reads, or a Python
+    /// file the imports that others go through. Must run before the file's
+    /// stored nodes are deleted.
     async fn touch_java_surface(
         &self,
         touched: &mut TouchedSet,
@@ -1220,6 +1233,15 @@ impl TokenSave {
         if crate::extraction::java_calls::is_java_path(path) {
             let old = self.db.java_surface_by_file(path).await?;
             touched.touch_java_surface(&old, &crate::extraction::java_calls::surface(new_nodes));
+        }
+        if is_python_source(path) {
+            let old = self.db.python_import_surface_by_file(path).await?;
+            let imports = new_nodes
+                .iter()
+                .filter(|node| node.kind == NodeKind::Use)
+                .filter_map(|node| node.signature.as_deref());
+            let new = crate::resolution::import_surface(!new_nodes.is_empty(), imports);
+            touched.touch_python_surface(path, &old, &new);
         }
         Ok(())
     }
@@ -1887,6 +1909,7 @@ impl TokenSave {
             let rust_crates = self.load_rust_crates(&all_nodes);
             let rust_crates_changed = self.rust_crates_changed(&rust_crates).await?;
             let rust_crates_fingerprint = rust_crates.fingerprint().to_string();
+            touched.follow_python_imports(&all_nodes);
             let resolver = ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
             crate::memstats::record("sync:resolve:build_caches");
             // Paged rather than materialised (#482), and narrowed to the
@@ -2157,6 +2180,21 @@ impl TokenSave {
                     .extractor_for_file(path)
                     .is_some_and(|extractor| extractor.language_name() == "C")
         };
+        // The same applies to Python files.
+        let backfill_python = !branch_transition
+            && self
+                .db
+                .get_metadata(PYTHON_IMPORT_METADATA)
+                .await?
+                .as_deref()
+                != Some(PYTHON_IMPORT_REVISION);
+        let legacy_python = |path: &str| {
+            backfill_python
+                && self
+                    .registry
+                    .extractor_for_file(path)
+                    .is_some_and(|extractor| extractor.language_name() == "Python")
+        };
 
         let detection_fingerprint = format!(
             "v2:{:?}:{:?}",
@@ -2199,6 +2237,7 @@ impl TokenSave {
                         || branch_transition
                         || legacy_java(path)
                         || legacy_c(path)
+                        || legacy_python(path)
                         || (detection_changed && detection_can_change(path))
                         || record.modified_at != *mtime
                         || record.size != *size
@@ -2275,6 +2314,7 @@ impl TokenSave {
                         && !(detection_changed && detection_can_change(path))
                         && !legacy_java(path)
                         && !legacy_c(path)
+                        && !legacy_python(path)
                     {
                         // mtime changed but content identical (e.g. touch) —
                         // update stored mtime so we skip it next time
@@ -2583,6 +2623,7 @@ impl TokenSave {
                 load_span.finish();
                 crate::memstats::set_graph_nodes(all_nodes.len() as u64);
                 crate::memstats::record("sync:resolve:load_nodes");
+                touched.follow_python_imports(&all_nodes);
                 let mut caches_span = crate::profile::span(ResolvePhase::BuildCaches);
                 let resolver =
                     ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
@@ -2665,6 +2706,11 @@ impl TokenSave {
         if backfill_c {
             self.db
                 .set_metadata(C_EXTRACTION_METADATA, C_EXTRACTION_REVISION)
+                .await?;
+        }
+        if backfill_python {
+            self.db
+                .set_metadata(PYTHON_IMPORT_METADATA, PYTHON_IMPORT_REVISION)
                 .await?;
         }
 

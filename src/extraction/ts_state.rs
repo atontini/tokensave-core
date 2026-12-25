@@ -11,6 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tree_sitter::Node as TsNode;
 
+use crate::extraction::python_imports::PythonImportSites;
 #[cfg(feature = "lang-ruby")]
 use crate::types::Visibility;
 use crate::types::{Edge, ExtractionResult, Node, UnresolvedRef};
@@ -50,6 +51,9 @@ pub(crate) struct ExtractionState {
     /// One entry per enclosing Python class, innermost last. See
     /// [`PythonClassAttrs`]. Other extractors leave it empty.
     pub(crate) python_class_attrs: Vec<PythonClassAttrs>,
+    /// Import aliases of a Python file and references that need them. Other
+    /// extractors leave it empty.
+    pub(crate) python_import_sites: PythonImportSites,
     /// Current Ruby visibility mode inside a class/module body (private/protected/
     /// public switches). Other extractors leave it at the default Pub.
     #[cfg(feature = "lang-ruby")]
@@ -171,6 +175,7 @@ impl ExtractionState {
             timestamp,
             class_depth: 0,
             python_class_attrs: Vec::new(),
+            python_import_sites: PythonImportSites::default(),
             #[cfg(feature = "lang-ruby")]
             visibility_mode: Visibility::Pub,
             #[cfg(feature = "lang-ruby")]

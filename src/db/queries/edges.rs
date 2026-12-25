@@ -1,9 +1,11 @@
 //! Edge queries and graph-edge lookups.
 use super::*;
+use crate::extraction::python_imports::ImportEvidence;
 use crate::profile::{DbOp, ResolvePhase};
 
 /// Deletes resolver-written edges for the JSON array of
-/// [source, line, kind, simple target name] keys. Probe
+/// [source, line, kind, simple target name] keys, where a null name stands for
+/// every target. Probe
 /// idx_edges_source_kind_line first, then check each candidate's target name
 /// through the node primary key. This bounds the lookup to the call site
 /// even for popular names and high fan-out callers. Unary + keeps the
@@ -17,7 +19,7 @@ const RESOLVED_EDGES_FOR_KEYS: &str = "id IN (
      AND e.line = json_extract(k.value, '$[1]')
     CROSS JOIN nodes AS n
       ON n.id = e.target
-     AND +n.name = json_extract(k.value, '$[3]')
+     AND (json_extract(k.value, '$[3]') IS NULL OR +n.name = json_extract(k.value, '$[3]'))
     WHERE e.resolved_by IS NOT NULL
 )";
 
@@ -80,23 +82,22 @@ async fn clear_overlapping_resolution(
 /// kind, simple target name). References that differ only in column or in
 /// the qualifier of their name share a key, as their edges are matched by
 /// the same DELETE. An `extends` reference has a second key, because its edge
-/// is stored as `implements` when the target is a C# or Swift interface.
-fn invalidation_keys(refs: &[UnresolvedRef]) -> Vec<(&str, u32, &'static str, &str)> {
+/// is stored as `implements` when the target is a C# or Swift interface. A
+/// Python reference through an import has no target name, because a package can
+/// export a declaration under another one. This clears the whole site, whose
+/// other references an incremental pass resolves again as well.
+fn invalidation_keys(refs: &[UnresolvedRef]) -> Vec<(&str, u32, &'static str, Option<&str>)> {
     let mut keys: Vec<_> = refs
         .iter()
         .flat_map(|r| {
+            let target = ImportEvidence::decode(&r.reference_name)
+                .is_none()
+                .then(|| crate::resolution::target_ref_name(&r.reference_name));
             let stored_as =
                 (r.reference_kind == EdgeKind::Extends).then_some(EdgeKind::Implements.as_str());
             std::iter::once(r.reference_kind.as_str())
                 .chain(stored_as)
-                .map(|kind| {
-                    (
-                        r.from_node_id.as_str(),
-                        r.line,
-                        kind,
-                        crate::resolution::target_ref_name(&r.reference_name),
-                    )
-                })
+                .map(move |kind| (r.from_node_id.as_str(), r.line, kind, target))
         })
         .collect();
     keys.sort_unstable();
@@ -2828,9 +2829,9 @@ mod invalidation_tests {
         assert_eq!(
             keys,
             vec![
-                ("c", 3, "calls", "run"),
-                ("c", 3, "calls", "stop"),
-                ("c", 3, "uses", "run")
+                ("c", 3, "calls", Some("run")),
+                ("c", 3, "calls", Some("stop")),
+                ("c", 3, "uses", Some("run"))
             ]
         );
     }
