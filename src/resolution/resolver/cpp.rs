@@ -13,6 +13,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ptr;
 
 use super::{
     is_c_family, is_header_path, lang_from_path, path_scope, qualified_name_without_file_prefix,
@@ -328,7 +329,7 @@ impl<'a> ReferenceResolver<'a> {
 
         let named = self.cpp_candidates_by_name(uref, spelling);
         let has_fit = |candidate: &&Candidate<'_>| candidate.fit(arguments, &named) != Fit::No;
-        let is_in_scope = |node: &Node| functions.iter().any(|other| other.id == node.id);
+        let is_in_scope = |node: &Node| functions.iter().any(|other| ptr::eq(*other, node));
         let (mut accepted, mut others): (Vec<&Node>, Vec<&Node>) = named
             .iter()
             .filter(has_fit)
@@ -498,7 +499,8 @@ impl<'a> ReferenceResolver<'a> {
     /// inherited member and a name from a `using` directive.
     ///
     /// `pool` holds the functions to choose from, and `named` all with that
-    /// name.
+    /// name. Two overloads declared on one line share a node ID, so the nodes
+    /// themselves are compared.
     fn select_cpp_overload_by_name(
         &self,
         uref: &UnresolvedRef,
@@ -509,7 +511,7 @@ impl<'a> ReferenceResolver<'a> {
         let is_common = CROSS_FILE_BLOCKLIST.contains(&simple_ref_name(&uref.reference_name));
         let pool: Vec<&Candidate<'a>> = named
             .iter()
-            .filter(|candidate| pool.iter().any(|node| node.id == candidate.node.id))
+            .filter(|candidate| pool.iter().any(|node| ptr::eq(*node, candidate.node)))
             .filter(|candidate| !is_common || candidate.node.file_path == uref.file_path)
             .collect();
         let Some(first) = pool.first() else {

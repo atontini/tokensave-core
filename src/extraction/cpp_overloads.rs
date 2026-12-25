@@ -51,23 +51,10 @@ pub(crate) fn decode(reference: &str) -> Option<(Option<usize>, &str)> {
     Some((Some(arguments.parse().ok()?), spelling))
 }
 
-/// Whether the `#define` in `directive` may stand for several arguments:
-/// `#define PAIR(a, b) a, b` does.
-pub(super) fn expands_to_several_arguments(directive: &str, name: &str) -> bool {
-    let directive = mask_literals(directive);
-    let rest = directive
-        .split_once("define")
-        .and_then(|(_, rest)| rest.trim_start().strip_prefix(name));
-    let Some(rest) = rest else {
-        return false;
-    };
-    // Only a parenthesis right after the name opens a parameter list.
-    let body = if rest.starts_with('(') {
-        rest.split_once(')').map_or("", |(_, body)| body)
-    } else {
-        rest
-    };
-    !top_level_positions(body, b',').is_empty()
+/// Whether a macro with this replacement text may stand for several arguments:
+/// `a, b` does, `max(a, b)` does not.
+pub(super) fn is_argument_list(replacement: &str) -> bool {
+    !top_level_positions(&mask_literals(replacement), b',').is_empty()
 }
 
 /// The reference as written in the source, without its call evidence.
@@ -414,19 +401,14 @@ mod tests {
 
     #[test]
     fn a_macro_may_expand_to_several_arguments() {
-        for (directive, expected) in [
-            ("#define NARG(a, b) a, b", true),
-            ("#define NARG 1, 2", true),
-            ("#define NARG(a, b) max(a, b)", false),
-            ("#define NARG(a, b) (a, b)", false),
-            ("#define NARG ','", false),
-            ("#define NARG", false),
+        for (replacement, expected) in [
+            ("a, b", true),
+            ("max(a, b)", false),
+            ("(a, b)", false),
+            ("','", false),
+            ("", false),
         ] {
-            assert_eq!(
-                expands_to_several_arguments(directive, "NARG"),
-                expected,
-                "{directive}"
-            );
+            assert_eq!(is_argument_list(replacement), expected, "{replacement}");
         }
     }
 

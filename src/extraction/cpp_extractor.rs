@@ -64,6 +64,8 @@ struct ExtractionState {
     edges: Vec<Edge>,
     unresolved_refs: Vec<UnresolvedRef>,
     counted_calls: Vec<CountedCall>,
+    /// Whether each macro of this file may stand for several arguments.
+    macros: HashMap<String, bool>,
     errors: Vec<String>,
     /// Stack of (name, `node_id`) for building qualified names and parent edges.
     node_stack: Vec<(String, String)>,
@@ -89,6 +91,7 @@ impl ExtractionState {
             edges: Vec::new(),
             unresolved_refs: Vec::new(),
             counted_calls: Vec::new(),
+            macros: HashMap::new(),
             errors: Vec::new(),
             node_stack: Vec::new(),
             file_path: file_path.to_string(),
@@ -220,7 +223,11 @@ impl CppExtractor {
             "template_declaration" => Self::visit_template(state, node),
             "using_declaration" => Self::visit_using_declaration(state, node),
             "alias_declaration" => Self::visit_alias_declaration(state, node),
-            "preproc_def" => Self::visit_preproc_def(state, node),
+            "preproc_def" => {
+                Self::record_macro(state, node);
+                Self::visit_preproc_def(state, node);
+            }
+            "preproc_function_def" => Self::record_macro(state, node),
             "preproc_include" => Self::visit_preproc_include(state, node),
             "access_specifier" => Self::visit_access_specifier(state, node),
             // Both `extern "C" void foo() {}` and `extern "C" { ... }` parse
@@ -2408,6 +2415,18 @@ impl CppExtractor {
     // Preprocessor
     // -------------------------------------------------------
 
+    /// Notes whether a macro of this file may stand for several arguments.
+    fn record_macro(state: &mut ExtractionState, node: TsNode<'_>) {
+        let Some(name) = node.child_by_field_name("name") else {
+            return;
+        };
+        let is_list = node
+            .child_by_field_name("value")
+            .is_some_and(|value| cpp_overloads::is_argument_list(&state.node_text(value)));
+        // A name may have one definition for each branch of an `#if`.
+        *state.macros.entry(state.node_text(name)).or_default() |= is_list;
+    }
+
     /// Extract a preprocessor #define.
     fn visit_preproc_def(state: &mut ExtractionState, node: TsNode<'_>) {
         let name = find_child_by_kind(node, "identifier")
@@ -2761,14 +2780,7 @@ impl CppExtractor {
     fn record_overload_evidence(state: &mut ExtractionState) {
         let mut declarations: HashMap<&str, usize> = HashMap::new();
         let mut callers: HashMap<&str, &str> = HashMap::new();
-        // Whether each macro of this file may stand for several arguments.
-        let mut macros: HashMap<&str, bool> = HashMap::new();
         for node in &state.nodes {
-            if node.kind == NodeKind::PreprocessorDef {
-                let directive = node.signature.as_deref().unwrap_or_default();
-                let is_list = cpp_overloads::expands_to_several_arguments(directive, &node.name);
-                *macros.entry(node.name.as_str()).or_default() |= is_list;
-            }
             if cpp_overloads::is_overloadable(&node.kind) {
                 *declarations.entry(node.name.as_str()).or_default() += 1;
                 callers.insert(node.id.as_str(), node.name.as_str());
@@ -2784,7 +2796,7 @@ impl CppExtractor {
             let is_qualified = call.spelling.contains("::");
             if is_qualified || call.is_operator || is_overloaded || is_own_name {
                 let has_unknown_macro = call.possible_macros.iter().any(|argument| {
-                    match macros.get(argument.name.as_str()) {
+                    match state.macros.get(&argument.name) {
                         Some(is_list) => *is_list,
                         None => argument.is_call && is_macro_name(&argument.name),
                     }

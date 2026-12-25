@@ -393,6 +393,225 @@ Derived& Derived::operator=(const Derived& o) { Base::operator=(o); return *this
         .contains("shape.hpp:3 Derived -> shape.hpp:2 Base"));
 }
 
+const INHERITED: &str = "namespace ns {
+struct Base { void update(int); void update(int, int); };
+void Base::update(int a) {}
+void Base::update(int a, int b) {}
+struct Derived : Base { void run(); };
+void Derived::run() { update(1); }
+void put(int a) {}
+void put(int a, int b) {}
+}
+using namespace ns;
+void user() { put(1); }
+";
+
+#[tokio::test]
+async fn a_function_near_the_caller_comes_before_an_unrelated_global_one() {
+    let expected = set(&[
+        "a.cpp:6 ns::Derived::run -> a.cpp:3 ns::Base::update",
+        "a.cpp:11 user -> a.cpp:7 ns::put",
+    ]);
+    for other in [
+        "static void update(int x) {}\nstatic void put(int x) {}\n",
+        "void update(int x) {}\nvoid put(int x) {}\n",
+        "namespace { void update(int x) {}\nvoid put(int x) {} }\n",
+    ] {
+        let (_dir, ts) = index(&[("a.cpp", INHERITED), ("b.cpp", other)]).await;
+        assert_eq!(calls(&ts).await, expected, "{other}");
+    }
+}
+
+#[tokio::test]
+async fn a_function_in_an_included_header_comes_before_an_unrelated_one() {
+    let base = "#pragma once
+struct Base { void update(int a) {} void update(int a, int b) {} };
+";
+    let run = "#include \"../base.hpp\"
+struct Derived : Base { void update(); void run(); };
+void Derived::update() {}
+void Derived::run() { update(1); }
+";
+    let unrelated = "void update(int x) {}\n";
+    let (_dir, ts) = index(&[
+        ("base.hpp", base),
+        ("src/run.cpp", run),
+        ("b.cpp", unrelated),
+    ])
+    .await;
+    // `Derived::update` hides both overloads in C++, so no link is right too.
+    // The unrelated function never is.
+    assert!(calls(&ts)
+        .await
+        .iter()
+        .all(|link| !link.contains("b.cpp") && !link.contains("Derived::update")));
+}
+
+#[tokio::test]
+async fn unrelated_functions_with_the_same_name_are_a_tie() {
+    let (_dir, ts) = index(&[
+        (
+            "a.cpp",
+            "void load(int a, int b, int c) { load(1); }
+",
+        ),
+        ("b.cpp", "void load(int x) {}\n"),
+        ("c.cpp", "namespace ns { void load(int x) {} }\n"),
+    ])
+    .await;
+    assert_eq!(calls(&ts).await, set(&[]));
+}
+
+#[tokio::test]
+async fn comments_and_literals_are_no_parameters() {
+    let (_dir, ts) = index(&[
+        (
+            "conv.cpp",
+            "void conv(int a /* rows, not cols */) {}
+void conv(long a, long b = 0, long c = 0) {}
+void sep(const char* s, char d = ',') {}
+void sep(const char* s, char d, int n) {}
+void user() { conv(1, 2); sep(\"a\"); }
+",
+        ),
+        (
+            "view.hpp",
+            "#pragma once
+struct View {
+  void resize(int w, // width, in pixels
+              int h = 0);
+  void resize(int w, int h, int d);
+};
+",
+        ),
+        (
+            "view.cpp",
+            "#include \"view.hpp\"
+void View::resize(int w, int h) {}
+void View::resize(int w, int h, int d) { resize(w); }
+",
+        ),
+    ])
+    .await;
+    assert_eq!(
+        calls(&ts).await,
+        set(&[
+            "conv.cpp:5 user -> conv.cpp:2 conv",
+            "conv.cpp:5 user -> conv.cpp:3 sep",
+            "view.cpp:3 View::resize -> view.cpp:2 View::resize",
+        ])
+    );
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    let signatures: Vec<&str> = nodes
+        .iter()
+        .filter(|node| node.file_path == "view.hpp" && node.name == "resize")
+        .filter_map(|node| node.signature.as_deref())
+        .collect();
+    assert!(
+        signatures.contains(&"void resize(int w, int h = 0)"),
+        "{signatures:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_macro_or_a_pack_leaves_the_count_open() {
+    let (_dir, ts) = index(&[(
+        "count.cpp",
+        "#define NARG(a, b) a, b
+#define TWICE(a) (a + a)
+void one(int a) {}
+void one(int a, int b) {}
+void two(int a) {}
+void two(int a, int b) {}
+void user() { one(NARG(1, 2)); one(OTHER_FILE(1)); two(TWICE(1)); }
+template <typename... Args> void pack(Args... args) { one(args...); }
+",
+    )])
+    .await;
+    assert_eq!(
+        calls(&ts).await,
+        set(&["count.cpp:7 user -> count.cpp:5 two"])
+    );
+    let ties = ts.db().get_ambiguous_calls(None, 10).await.expect("ties");
+    assert!(ties.iter().any(|tie| tie.reference_name == "one"));
+}
+
+#[tokio::test]
+async fn a_reserved_name_in_std_is_found_by_name() {
+    let (_dir, ts) = index(&[(
+        "throw.cpp",
+        "BEGIN_NAMESPACE_STD
+void __throw_error(int code) {}
+void user() { std::__throw_error(1); }
+",
+    )])
+    .await;
+    assert_eq!(
+        calls(&ts).await,
+        set(&["throw.cpp:3 user -> throw.cpp:2 __throw_error"])
+    );
+}
+
+#[tokio::test]
+async fn a_friend_specialization_is_no_target_for_other_languages() {
+    let (_dir, ts) = index(&[
+        (
+            "internal.h",
+            "#pragma once
+namespace ssl {
+template <typename T> T* New();
+struct DC { friend DC* New<DC>(); };
+}
+",
+        ),
+        (
+            "err.go",
+            "package main
+
+import \"errors\"
+
+func fail() error { return errors.New(\"x\") }
+",
+        ),
+    ])
+    .await;
+    assert_eq!(calls(&ts).await, set(&[]));
+}
+
+#[tokio::test]
+async fn public_queries_return_the_source_spelling() {
+    let (_dir, ts) = index(&[(
+        "merge.cpp",
+        "namespace cv {
+void merge(int a, int b) {}
+void merge(int a) { cv::merge(a, 2); }
+}
+",
+    )])
+    .await;
+    let db = ts.db();
+    let all = db.get_unresolved_refs().await.expect("all");
+    let [call] = all.as_slice() else {
+        panic!("one reference: {all:?}");
+    };
+    let source = call.from_node_id.clone();
+    let page = db.get_unresolved_refs_after(0, 10).await.expect("page");
+    let sources = std::slice::from_ref(&source);
+    let from_source = db
+        .get_unresolved_refs_for_sources(sources)
+        .await
+        .expect("by source");
+    let at_site = db
+        .get_unresolved_refs_at_sites(&[(source.clone(), call.line)])
+        .await
+        .expect("by site");
+    let names: Vec<&str> = [call, &page[0].1, &from_source[0], &at_site[0]]
+        .iter()
+        .map(|reference| reference.reference_name.as_str())
+        .collect();
+    assert_eq!(names, ["cv::merge"; 4]);
+}
+
 /// Every node, edge and tie of the graph.
 async fn graph(ts: &TokenSave) -> BTreeSet<String> {
     let mut graph: BTreeSet<String> = ts
@@ -418,11 +637,20 @@ async fn graph(ts: &TokenSave) -> BTreeSet<String> {
 
 #[tokio::test]
 async fn a_sync_gives_the_graph_of_a_full_index() {
+    // Overloads stand on their own lines: two on one line share a node ID, and
+    // only one of them reaches the database.
     const USER: &str = "#include \"ops.hpp\"
 void user() { cv::OpA::makeExpr(1); cv::OpA::makeExpr(1, 2); }
 ";
+    const INCLUDING: &str = "#include \"b.hpp\"
+struct Local {
+    void put(int);
+    void put(int, int);
+    void run() { put(1); update(1); }
+};
+";
     let (dir, ts) = index(&[("ops.hpp", OPS_HPP), ("user.cpp", USER)]).await;
-    let steps: [&[(&str, &str)]; 4] = [
+    let steps: [&[(&str, &str)]; 7] = [
         // The definition appears, then an overload, then the overload moves.
         &[("ops.cpp", OPS_CPP)],
         &[
@@ -451,6 +679,13 @@ void cv::OpA::makeExpr(int a, int b) { makeExpr(a); }
             "ops.cpp",
             "#include \"ops.hpp\"\nvoid cv::OpA::makeExpr(int) {}\n",
         )],
+        // An unrelated function appears, then the caller includes its header.
+        &[("a.cpp", INHERITED), ("b.hpp", "#pragma once\n")],
+        &[(
+            "b.hpp",
+            "#pragma once\nvoid update(int x) {}\nvoid put(int x) {}\n",
+        )],
+        &[("a.cpp", INCLUDING)],
     ];
     for (step, files) in steps.into_iter().enumerate() {
         write(dir.path(), files);
