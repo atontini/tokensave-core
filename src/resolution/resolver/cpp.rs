@@ -111,9 +111,15 @@ struct Candidate<'a> {
 
 impl<'a> Candidate<'a> {
     fn new(node: &'a Node) -> Self {
+        // A sync loads the signatures of these kinds only
+        // (`get_all_nodes_for_resolution`), and must select the same function
+        // as a full index.
+        let has_parameters =
+            cpp_overloads::is_overloadable(&node.kind) || node.kind == NodeKind::Constructor;
         let parameters = node
             .signature
             .as_deref()
+            .filter(|_| has_parameters)
             .and_then(|signature| Parameters::from_signature(signature, &node.name));
         Self { node, parameters }
     }

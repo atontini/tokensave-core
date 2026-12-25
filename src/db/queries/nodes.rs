@@ -1097,8 +1097,9 @@ impl Database {
     /// field stores its whole declaration, initializer included; each row
     /// keeps only the named declarator's type and its private and static
     /// modifiers for resolution.
-    /// C++ functions that share a name with a call carrying an argument count
-    /// keep theirs: the resolver reads parameter lists and default values.
+    /// C++ functions and constructors that share a name with a call carrying an
+    /// argument count keep theirs: the resolver reads parameter lists and
+    /// default values.
     /// A Java `import static` keeps its signature so the resolver can tell it
     /// from a type import with the same name.
     pub async fn get_all_nodes_for_resolution(&self) -> Result<Vec<Node>> {
@@ -1130,7 +1131,8 @@ impl Database {
                          WHEN file_path LIKE '%.java' AND kind = 'use'
                               AND signature LIKE 'import%static%'
                          THEN signature
-                         WHEN kind IN ('function', 'method', 'abstract_method', 'template')
+                         WHEN kind IN ('function', 'method', 'abstract_method', 'constructor',
+                                       'template')
                               AND name IN (SELECT reference_leaf FROM unresolved_refs
                                            WHERE reference_name >= ?1 AND reference_name < ?2)
                          THEN signature END AS signature,

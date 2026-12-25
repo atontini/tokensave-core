@@ -788,6 +788,30 @@ void cv::OpA::makeExpr(int a, int b) { makeExpr(a); }
 }
 
 #[tokio::test]
+async fn a_sync_selects_the_same_constructor_as_a_full_index() {
+    let source = "struct Range {
+  Range() {}
+  Range(int first) {}
+  Range(int first, int last) {}
+  template <typename T> Range(T first, T last, int step) {}
+  template <typename T> Range(T first, T last, int step, int limit) {}
+};
+void user() { Range(1, 2); }
+";
+    let (dir, ts) = index(&[("range.cpp", source)]).await;
+    let expected = graph(&ts).await;
+    assert_eq!(
+        calls(&ts).await,
+        set(&["range.cpp:8 user -> range.cpp:4 Range::Range"])
+    );
+    let edited = format!("{source}// The end.\n");
+    write(dir.path(), &[("range.cpp", &edited)]);
+    let result = ts.sync().await.expect("sync");
+    assert_eq!(result.modified_paths, ["range.cpp"]);
+    assert_eq!(graph(&ts).await, expected);
+}
+
+#[tokio::test]
 async fn an_older_index_is_extracted_again_by_the_next_sync() {
     let (_dir, ts) = index(&[
         ("ops.hpp", OPS_HPP),
