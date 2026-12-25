@@ -21,6 +21,9 @@ const RUST_CRATES_METADATA: &str = "rust_crates";
 // Refresh existing Java rows so bare calls carry overload evidence.
 // Re-extract Java files to mark lambda calls as deferred and record method references as uses.
 const JAVA_CALL_EVIDENCE_REVISION: &str = "6";
+const C_EXTRACTION_METADATA: &str = "c_extraction_revision";
+// Re-extract C files for the functions that a parse error hid (#134).
+const C_EXTRACTION_REVISION: &str = "1";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -257,6 +260,32 @@ fn report_skipped_extensions<V: Fn(&str)>(skipped: &[(String, usize)], on_verbos
             "…and {rest} more extension(s) skipped (no registered extractor)"
         ));
     }
+}
+
+/// Notes in `partly_indexed` what an extractor could not read in a file that it
+/// otherwise extracted.
+fn note_partly_indexed(
+    path: &str,
+    result: &ExtractionResult,
+    partly_indexed: &mut Vec<(String, String)>,
+) {
+    if !result.errors.is_empty() {
+        partly_indexed.push((path.to_string(), result.errors.join("; ")));
+    }
+}
+
+/// Logs how many files a run indexed only in part. The debug log holds no
+/// paths, so the files themselves are only in the returned result.
+fn log_partly_indexed(partly_indexed: &[(String, String)]) {
+    if partly_indexed.is_empty() {
+        return;
+    }
+    event(
+        Level::Warn,
+        "index",
+        "partly_indexed",
+        || serde_json::json!({ "files": partly_indexed.len() }),
+    );
 }
 
 /// Is `target` the project root itself, or one of the root's ancestors?
@@ -858,11 +887,13 @@ impl TokenSave {
         let mut all_unresolved = Vec::new();
         let mut file_records = Vec::new();
         let mut body_documents = Vec::new();
+        let mut partly_indexed = Vec::new();
         let mut total_nodes = 0;
 
         let extraction_count = extractions.len();
         for (idx, (file_path, result, hash, size, mtime)) in extractions.into_iter().enumerate() {
             on_file(idx + 1, total, &file_path);
+            note_partly_indexed(&file_path, &result, &mut partly_indexed);
             total_nodes += result.nodes.len();
             if let Ok(source) = sync::read_source_file(&project_root.join(&file_path)) {
                 body_documents.extend(build_executable_body_documents(
@@ -888,6 +919,7 @@ impl TokenSave {
         }
 
         extract_span.finish();
+        log_partly_indexed(&partly_indexed);
         on_verbose(&format!(
             "extracted {} nodes, {} edges from {} files in {:.1}s",
             total_nodes,
@@ -1109,6 +1141,9 @@ impl TokenSave {
                 .set_metadata(JAVA_CALL_EVIDENCE_METADATA, JAVA_CALL_EVIDENCE_REVISION)
                 .await?;
         }
+        self.db
+            .set_metadata(C_EXTRACTION_METADATA, C_EXTRACTION_REVISION)
+            .await?;
 
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
@@ -1133,6 +1168,7 @@ impl TokenSave {
             edge_count: total_edges,
             duration_ms,
             skipped_extensions,
+            partly_indexed,
         };
         debug_assert!(
             result.node_count >= result.file_count || result.file_count == 0,
@@ -1778,7 +1814,9 @@ impl TokenSave {
         // Which files and names this sync touched, so resolution can skip the
         // references it provably cannot have changed (#484). The deleted half
         // has to be read before `delete_nodes_by_file` removes the rows.
+        let mut partly_indexed = Vec::new();
         for (file_path, result, hash, size, mtime) in sync_extractions {
+            note_partly_indexed(&file_path, &result, &mut partly_indexed);
             touched.touch_file(&file_path);
             let old_nodes = self.db.touched_nodes_by_file(&file_path).await?;
             ruby_changed |= template_changes_reopenings(&file_path, &old_nodes, &result.nodes);
@@ -1813,6 +1851,7 @@ impl TokenSave {
                 kind: FileKind::Code,
             });
         }
+        log_partly_indexed(&partly_indexed);
         self.db
             .insert_executable_body_documents(&body_documents)
             .await?;
@@ -2104,6 +2143,20 @@ impl TokenSave {
                     .get(path)
                     .is_some_and(|record| record.kind == FileKind::Code)
         };
+        let backfill_c = !branch_transition
+            && self
+                .db
+                .get_metadata(C_EXTRACTION_METADATA)
+                .await?
+                .as_deref()
+                != Some(C_EXTRACTION_REVISION);
+        let legacy_c = |path: &str| {
+            backfill_c
+                && self
+                    .registry
+                    .extractor_for_file(path)
+                    .is_some_and(|extractor| extractor.language_name() == "C")
+        };
 
         let detection_fingerprint = format!(
             "v2:{:?}:{:?}",
@@ -2145,6 +2198,7 @@ impl TokenSave {
                         || legacy_cpp(path)
                         || branch_transition
                         || legacy_java(path)
+                        || legacy_c(path)
                         || (detection_changed && detection_can_change(path))
                         || record.modified_at != *mtime
                         || record.size != *size
@@ -2220,6 +2274,7 @@ impl TokenSave {
                         && record.content_hash == *new_hash
                         && !(detection_changed && detection_can_change(path))
                         && !legacy_java(path)
+                        && !legacy_c(path)
                     {
                         // mtime changed but content identical (e.g. touch) —
                         // update stored mtime so we skip it next time
@@ -2421,6 +2476,7 @@ impl TokenSave {
         let mut total_edges = 0usize;
         let mut queued_edges: Vec<Edge> = Vec::new();
         let mut file_records = Vec::with_capacity(total);
+        let mut partly_indexed = Vec::new();
         let mut body_documents = Vec::new();
         for (idx, (file_path, result, hash, size, mtime)) in
             sync_extractions.into_iter().enumerate()
@@ -2431,6 +2487,7 @@ impl TokenSave {
             // because on a large tree this loop is minutes of work.
             crate::cancel::check_partial("sync")?;
             on_progress(idx + 1, total, &file_path);
+            note_partly_indexed(&file_path, &result, &mut partly_indexed);
 
             total_nodes += result.nodes.len();
             total_edges += result.edges.len();
@@ -2469,6 +2526,7 @@ impl TokenSave {
                 kind: FileKind::Code,
             });
         }
+        log_partly_indexed(&partly_indexed);
         self.db
             .insert_executable_body_documents(&body_documents)
             .await?;
@@ -2604,6 +2662,11 @@ impl TokenSave {
                 .set_metadata(JAVA_CALL_EVIDENCE_METADATA, JAVA_CALL_EVIDENCE_REVISION)
                 .await?;
         }
+        if backfill_c {
+            self.db
+                .set_metadata(C_EXTRACTION_METADATA, C_EXTRACTION_REVISION)
+                .await?;
+        }
 
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
@@ -2638,6 +2701,7 @@ impl TokenSave {
             skipped_paths: skipped,
             removed_paths: removed,
             skipped_extensions,
+            partly_indexed,
         })
     }
 

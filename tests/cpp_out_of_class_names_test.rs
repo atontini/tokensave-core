@@ -811,3 +811,50 @@ async fn an_older_index_is_extracted_again_by_the_next_sync() {
     let second = ts.sync().await.expect("second sync");
     assert_eq!(second.files_modified, 0, "the upgrade runs once");
 }
+
+/// The C recovery of #132 has its own revision, and a `.h` file needs both.
+#[tokio::test]
+async fn the_c_and_cpp_revisions_complete_an_index_together() {
+    let (_dir, ts) = index(&[
+        (
+            "scan.c",
+            "#include \"scan.h\"\nint scan(int a) { return a; }\n",
+        ),
+        ("scan.h", "#pragma once\nint scan(int a);\n"),
+        ("ops.h", OPS_HPP),
+        ("ops.cpp", OPS_CPP),
+    ])
+    .await;
+    let expected = graph(&ts).await;
+    let c = "c_extraction_revision";
+    let cpp = "cpp_extraction_revision";
+    for (missing, files) in [
+        (vec![c, cpp], vec!["ops.cpp", "ops.h", "scan.c", "scan.h"]),
+        (vec![c], vec!["ops.h", "scan.c", "scan.h"]),
+        (vec![cpp], vec!["ops.cpp", "ops.h", "scan.h"]),
+        (vec![], vec![]),
+    ] {
+        let conn = ts.db().conn();
+        for key in &missing {
+            conn.execute("DELETE FROM metadata WHERE key = ?1", [*key])
+                .await
+                .expect("remove the revision");
+        }
+        for file in &files {
+            let age = "UPDATE nodes SET qualified_name = 'old', signature = 'old' \
+                       WHERE file_path = ?1 AND kind != 'file'";
+            conn.execute(age, [*file]).await.expect("age the file");
+        }
+
+        let mut refreshed = ts.sync().await.expect("sync").modified_paths;
+        refreshed.sort();
+        assert_eq!(refreshed, files, "missing {missing:?}");
+        assert_eq!(graph(&ts).await, expected, "missing {missing:?}");
+        for key in [c, cpp] {
+            let revision = ts.db().get_metadata(key).await.expect("metadata");
+            assert_eq!(revision.as_deref(), Some("1"), "{key}");
+        }
+        let second = ts.sync().await.expect("second sync").modified_paths;
+        assert!(second.is_empty(), "missing {missing:?}: {second:?}");
+    }
+}
