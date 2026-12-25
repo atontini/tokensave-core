@@ -550,8 +550,15 @@ impl CppExtractor {
         // `A::B::run` nests: the scope `A`, then the name `B::run`.
         while leaf.kind() == "qualified_identifier" {
             // An unknown macro before a definition makes the parser read
-            // `type name` as `type::name`, with the `::` missing.
-            if let Some(separator) = Self::scope_separator(leaf) {
+            // `type name` as `type::name`, with the `::` missing, and
+            // `type A::name` as `type::name`, with `A` as an error. All before
+            // is the return type then.
+            let separator = Self::scope_separator(leaf);
+            if separator.is_none() || find_child_by_kind(leaf, "ERROR").is_some() {
+                scope.clear();
+                is_global = false;
+            }
+            if let Some(separator) = separator {
                 let text = &state.source[leaf.start_byte()..separator.start_byte()];
                 match Self::scope_segment(&String::from_utf8_lossy(text)) {
                     Some(segment) => scope.push(segment),

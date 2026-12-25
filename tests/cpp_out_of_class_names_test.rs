@@ -491,6 +491,80 @@ async fn a_function_of_a_member_struct_is_no_member_of_the_outer_class() {
 }
 
 #[tokio::test]
+async fn a_qualified_return_type_after_a_macro_is_no_scope() {
+    let (_dir, ts) = index(&[(
+        "exp.cpp",
+        "namespace special {
+HD std::complex<double> exp(std::complex<double> z) { return std::exp(z); }
+HD std::complex<double> Gamma::log(std::complex<double> z) { return z; }
+void user(std::complex<double> z) { std::exp(z); exp(z); }
+}
+",
+    )])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    let functions: BTreeSet<&str> = nodes
+        .iter()
+        .filter(|node| node.kind == NodeKind::Function)
+        .map(|node| node.qualified_name.trim_start_matches("exp.cpp::"))
+        .collect();
+    assert_eq!(
+        functions,
+        BTreeSet::from(["special::Gamma::log", "special::exp", "special::user"])
+    );
+    // Only the plain `exp(z)`. Neither `std::exp(z)` means this function.
+    let targets: Vec<(String, Option<u32>)> = ts
+        .get_all_edges()
+        .await
+        .expect("edges")
+        .into_iter()
+        .filter(|edge| edge.kind == EdgeKind::Calls)
+        .map(|edge| (edge.source, edge.line))
+        .collect();
+    assert_eq!(targets.len(), 1, "{targets:?}");
+    assert_eq!(
+        calls(&ts).await,
+        set(&["exp.cpp:4 special::user -> exp.cpp:2 special::exp"])
+    );
+}
+
+#[tokio::test]
+async fn an_indirect_include_keeps_the_only_function_that_fits() {
+    let (_dir, ts) = index(&[
+        (
+            "base.hpp",
+            "#pragma once
+namespace t { void put(int a, int b); }
+",
+        ),
+        (
+            "base.cpp",
+            "#include \"base.hpp\"
+namespace t {
+void put(int a, int b) {}
+}
+",
+        ),
+        ("all.hpp", "#pragma once\n#include \"base.hpp\"\n"),
+        (
+            "use.cpp",
+            "#include \"all.hpp\"
+namespace t {
+void put(int a) {}
+void put(int a, int b, int c) {}
+}
+void user() { t::put(1, 2); }
+",
+        ),
+    ])
+    .await;
+    assert_eq!(
+        calls(&ts).await,
+        set(&["use.cpp:6 user -> base.cpp:3 t::put"])
+    );
+}
+
+#[tokio::test]
 async fn a_definition_for_each_platform_leaves_the_declaration() {
     let definition = "#include \"signal.hpp\"
 void Signal::dump(void* context) {}

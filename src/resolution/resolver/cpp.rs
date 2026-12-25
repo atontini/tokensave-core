@@ -324,17 +324,18 @@ impl<'a> ReferenceResolver<'a> {
             functions,
             is_global,
         } = self.cpp_functions_in_scope(uref, spelling);
+        let has_named_scope = !is_global || spelling.trim_start_matches("::").contains("::");
         if spelling.contains("::") {
             return if functions.is_empty() {
                 Overloads::OutOfScope
             } else {
-                self.select_cpp_overload(uref, arguments, &functions)
+                self.select_cpp_overload(uref, arguments, &functions, has_named_scope)
             };
         }
         let is_reachable =
             |node: &&Node| self.cpp_includes.reaches(&uref.file_path, &node.file_path);
         if functions.iter().any(is_reachable) {
-            return self.select_cpp_overload(uref, arguments, &functions);
+            return self.select_cpp_overload(uref, arguments, &functions, has_named_scope);
         }
 
         let named = self.cpp_candidates_by_name(uref, spelling);
@@ -373,7 +374,7 @@ impl<'a> ReferenceResolver<'a> {
         // The function may be inherited, or come from a `using` directive.
         let rivals = if is_global { unrelated } else { reachable };
         if rivals.is_empty() {
-            return self.select_cpp_overload(uref, arguments, &functions);
+            return self.select_cpp_overload(uref, arguments, &functions, has_named_scope);
         }
         accepted.extend(rivals);
         Overloads::Tied(accepted)
@@ -442,6 +443,7 @@ impl<'a> ReferenceResolver<'a> {
         uref: &UnresolvedRef,
         arguments: Option<usize>,
         in_scope: &[&'a Node],
+        has_named_scope: bool,
     ) -> Overloads<'a> {
         let candidates: Vec<Candidate<'a>> =
             in_scope.iter().map(|node| Candidate::new(node)).collect();
@@ -471,6 +473,11 @@ impl<'a> ReferenceResolver<'a> {
             if is_visible {
                 visible.push(candidate);
             }
+        }
+        // The file may include the declaration indirectly. A global function
+        // of another file may belong to another program.
+        if visible.is_empty() && has_named_scope {
+            visible = accepted;
         }
         let nodes: Vec<&Node> = visible.iter().map(|candidate| candidate.node).collect();
         // A template is no target for a call edge, but the call may mean it.
