@@ -16,6 +16,7 @@ use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
 
+mod js_classes;
 mod vue_options;
 
 /// Extracts code graph nodes and edges from TypeScript/JavaScript source files
@@ -35,6 +36,8 @@ struct ExtractionState {
     timestamp: u64,
     /// Whether the current declaration is inside an `export_statement`.
     in_export: bool,
+    /// The top-level names of the script, when it is JavaScript.
+    js_scope: Option<js_classes::JsScope>,
 }
 
 impl ExtractionState {
@@ -53,6 +56,7 @@ impl ExtractionState {
             source: source.as_bytes().to_vec(),
             timestamp,
             in_export: false,
+            js_scope: None,
         }
     }
 
@@ -72,6 +76,18 @@ impl ExtractionState {
             .unwrap_or("<invalid utf8>")
             .to_string()
     }
+}
+
+/// Whether scripts with this file extension are parsed as JavaScript.
+fn is_javascript_extension(extension: &str) -> bool {
+    matches!(extension, "js" | "jsx" | "mjs" | "cjs")
+}
+
+/// Whether the classes of a file can come from the JavaScript grammar.
+pub(crate) fn may_hold_javascript(path: &str) -> bool {
+    path.rsplit('.')
+        .next()
+        .is_some_and(|extension| extension == "vue" || is_javascript_extension(extension))
 }
 
 impl TypeScriptExtractor {
@@ -131,6 +147,15 @@ impl TypeScriptExtractor {
         for (extension, range) in regions {
             match Self::parse_source(source, extension, range) {
                 Ok(tree) => {
+                    let scope = state.js_scope.take();
+                    if is_javascript_extension(extension) {
+                        let mut scope = scope.unwrap_or_default();
+                        // The names are only needed to find a base class.
+                        if source.contains("extends") {
+                            scope.add_script(&state.source, tree.root_node());
+                        }
+                        state.js_scope = Some(scope);
+                    }
                     Self::visit_children(&mut state, tree.root_node());
                     if range.is_some()
                         && Path::new(file_path)
@@ -159,7 +184,7 @@ impl TypeScriptExtractor {
         let mut parser = Parser::new();
         let (key, label) = match extension {
             "tsx" => ("tsx", "TSX"),
-            "js" | "jsx" | "mjs" | "cjs" => ("javascript", "JavaScript"),
+            _ if is_javascript_extension(extension) => ("javascript", "JavaScript"),
             _ => ("typescript", "TypeScript"), // ts, mts, cts
         };
         let language = crate::extraction::ts_provider::language(key);
@@ -196,6 +221,12 @@ impl TypeScriptExtractor {
             "export_statement" => Self::visit_export_statement(state, node),
             "function_declaration" => Self::visit_function(state, node),
             "lexical_declaration" => Self::visit_lexical_declaration(state, node),
+            "variable_declaration" => {
+                let mut cursor = node.walk();
+                for declarator in node.named_children(&mut cursor) {
+                    js_classes::visit_declarator(state, declarator);
+                }
+            }
             // `abstract class` parses as its own node kind, not as a
             // `class_declaration` with a modifier. Dispatching only on the
             // latter dropped the class, every method on it, and every edge
@@ -212,8 +243,11 @@ impl TypeScriptExtractor {
                 // Namespace declarations appear as expression_statement > internal_module.
                 if let Some(internal) = find_child_by_kind(node, "internal_module") {
                     Self::visit_namespace(state, internal);
-                } else if Self::visit_prototype_assignment(state, node) {
-                    // `Foo.prototype.m = function () {}` defined a method of `Foo`.
+                } else if Self::visit_prototype_assignment(state, node)
+                    || js_classes::visit_assignment(state, node)
+                {
+                    // `Foo.prototype.m = function () {}` defined a method of
+                    // `Foo`, or `exports.Foo = class {}` defined a class.
                 } else if let Some(call) = find_child_by_kind(node, "call_expression") {
                     // Top-level describe()/it()/test() suites (#211).
                     if !Self::maybe_visit_test_call(state, call) {
@@ -432,6 +466,9 @@ impl TypeScriptExtractor {
                     "class_declaration" | "abstract_class_declaration" => {
                         Self::visit_class(state, child);
                     }
+                    // `export default class extends Base {}` has no name and is
+                    // an expression.
+                    "class" if state.js_scope.is_some() => Self::visit_class(state, child),
                     "interface_declaration" => Self::visit_interface(state, child, None),
                     "enum_declaration" => Self::visit_enum(state, child),
                     "type_alias_declaration" => Self::visit_type_alias(state, child),
@@ -585,6 +622,8 @@ impl TypeScriptExtractor {
                     // Check if this is an arrow function assignment.
                     if let Some(arrow) = find_child_by_kind(child, "arrow_function") {
                         Self::visit_arrow_function(state, child, arrow);
+                    } else if js_classes::visit_declarator(state, child) {
+                        // `const Foo = class {}` defined the class `Foo`.
                     } else if is_const {
                         // It's a const variable (not an arrow function).
                         Self::visit_const_variable(state, child);
@@ -787,17 +826,33 @@ impl TypeScriptExtractor {
         let name = find_child_by_kind(node, "type_identifier")
             .or_else(|| find_child_by_kind(node, "identifier"))
             .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+        Self::visit_named_class(state, node, name, node);
+    }
+
+    /// Extract the class `node` under `name`. `definition` is the code that
+    /// defines the name: the class itself, or the declarator or statement that
+    /// assigns a class expression. Returns the ID of the class.
+    fn visit_named_class(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        name: String,
+        definition: TsNode<'_>,
+    ) -> String {
         let visibility = if state.in_export {
             Visibility::Pub
         } else {
             Visibility::Private
         };
-        let docstring = Self::extract_jsdoc(state, node);
-        let signature = Some(Self::extract_signature(state, node));
-        let start_line = node.start_position().row as u32;
-        let end_line = node.end_position().row as u32;
-        let start_column = node.start_position().column as u32;
-        let end_column = node.end_position().column as u32;
+        let documented = definition
+            .parent()
+            .filter(|_| definition.kind() == "variable_declarator")
+            .unwrap_or(definition);
+        let docstring = Self::extract_jsdoc(state, documented);
+        let signature = Some(Self::signature_from(state, node, definition));
+        let start_line = definition.start_position().row as u32;
+        let end_line = definition.end_position().row as u32;
+        let start_column = definition.start_position().column as u32;
+        let end_column = definition.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
         let id = generate_node_id(&state.file_path, &NodeKind::Class, &name, start_line);
 
@@ -863,6 +918,7 @@ impl TypeScriptExtractor {
             Self::visit_class_body(state, body);
             state.node_stack.pop();
         }
+        id
     }
 
     /// Visit the body of a class, extracting methods and fields.
@@ -1731,6 +1787,10 @@ impl TypeScriptExtractor {
     /// Extract extends/implements from a class heritage clause.
     fn extract_class_heritage(state: &mut ExtractionState, node: TsNode<'_>, class_id: &str) {
         if let Some(heritage) = find_child_by_kind(node, "class_heritage") {
+            if state.js_scope.is_some() {
+                js_classes::visit_heritage(state, heritage, class_id);
+                return;
+            }
             let mut cursor = heritage.walk();
             if cursor.goto_first_child() {
                 loop {
@@ -2395,12 +2455,17 @@ impl TypeScriptExtractor {
 
     /// Extract the function/method signature (everything up to the body `{`).
     fn extract_signature(state: &ExtractionState, node: TsNode<'_>) -> String {
+        Self::signature_from(state, node, node)
+    }
+
+    /// The text from the start of `definition` to the body of `node`.
+    fn signature_from(state: &ExtractionState, node: TsNode<'_>, definition: TsNode<'_>) -> String {
         // Cut at the body node's start, not at the first `{`: destructured
         // parameters like `({ label, value }: Props)` contain braces (#205).
         let body_start = node
             .child_by_field_name("body")
             .map_or_else(|| node.end_byte(), |b| b.start_byte());
-        let start = node.start_byte();
+        let start = definition.start_byte();
         std::str::from_utf8(&state.source[start..body_start])
             .unwrap_or("<invalid utf8>")
             .trim()

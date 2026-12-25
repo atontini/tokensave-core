@@ -1116,6 +1116,9 @@ impl Database {
     /// A Java `import static` keeps its signature so the resolver can tell it
     /// from a type import with the same name. A Python import that binds
     /// another name than the declaration's keeps its statement too.
+    /// A JavaScript class that is assigned (`module.exports = class {}`) keeps
+    /// its signature, which starts with the assignment, and a constant that
+    /// holds a required module keeps the start of its own (#135).
     pub async fn get_all_nodes_for_resolution(&self) -> Result<Vec<Node>> {
         let mut rows = self
             .conn()
@@ -1148,6 +1151,14 @@ impl Database {
                          WHEN file_path LIKE '%.java' AND kind = 'use'
                               AND signature LIKE 'import%static%'
                          THEN signature
+                         WHEN kind = 'class' AND signature LIKE '%=%class%'
+                              AND (file_path LIKE '%.js' OR file_path LIKE '%.jsx'
+                                   OR file_path LIKE '%.mjs' OR file_path LIKE '%.cjs'
+                                   OR file_path LIKE '%.vue')
+                         THEN signature
+                         WHEN kind = 'const'
+                              AND substr(signature, 1, length(name) + 11) = name || ' = require('
+                         THEN name || ' = require('
                          WHEN kind IN ('function', 'method', 'abstract_method', 'constructor',
                                        'template')
                               AND name IN (SELECT reference_leaf FROM unresolved_refs

@@ -190,7 +190,8 @@ impl TouchedSet {
     ///
     /// A relative JS/TS import (`./hash.js`) resolves to a `File` node, whose
     /// name is its path, so it is re-attempted when any file it may name was
-    /// added or removed (#647).
+    /// added or removed (#647). A JavaScript base class from such an import
+    /// depends on that file in the same way (#135).
     pub fn needs_resolve(&self, file_path: &str, reference_name: &str) -> bool {
         self.files.contains(file_path)
             // A superclass, return type or field type can change in a file
@@ -219,8 +220,7 @@ impl TouchedSet {
                 }))
             || super::relative_module_candidates(
                 file_path,
-                super::js_specifier::augmentation_target(reference_name)
-                    .map_or(reference_name, |(module, _)| module),
+                super::js_specifier::referenced_module(reference_name).unwrap_or(reference_name),
             )
                 .iter()
                 .any(|candidate| self.names.contains(candidate))

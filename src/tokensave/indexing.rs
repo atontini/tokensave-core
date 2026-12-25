@@ -27,6 +27,9 @@ const C_EXTRACTION_REVISION: &str = "1";
 const PYTHON_IMPORT_METADATA: &str = "python_import_revision";
 // Re-extract Python files for the imports that references go through (#131).
 const PYTHON_IMPORT_REVISION: &str = "1";
+const JS_EXTRACTION_METADATA: &str = "js_extraction_revision";
+// Re-extract JavaScript files for their base classes (#135).
+const JS_EXTRACTION_REVISION: &str = "1";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -1156,6 +1159,9 @@ impl TokenSave {
         self.db
             .set_metadata(PYTHON_IMPORT_METADATA, PYTHON_IMPORT_REVISION)
             .await?;
+        self.db
+            .set_metadata(JS_EXTRACTION_METADATA, JS_EXTRACTION_REVISION)
+            .await?;
 
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
@@ -2195,6 +2201,21 @@ impl TokenSave {
                     .extractor_for_file(path)
                     .is_some_and(|extractor| extractor.language_name() == "Python")
         };
+        // The same applies to JavaScript files.
+        let backfill_js = !branch_transition
+            && self
+                .db
+                .get_metadata(JS_EXTRACTION_METADATA)
+                .await?
+                .as_deref()
+                != Some(JS_EXTRACTION_REVISION);
+        let legacy_js = |path: &str| {
+            backfill_js
+                && crate::extraction::typescript_extractor::may_hold_javascript(path)
+                && db_map
+                    .get(path)
+                    .is_some_and(|record| record.kind == FileKind::Code)
+        };
 
         let detection_fingerprint = format!(
             "v2:{:?}:{:?}",
@@ -2238,6 +2259,7 @@ impl TokenSave {
                         || legacy_java(path)
                         || legacy_c(path)
                         || legacy_python(path)
+                        || legacy_js(path)
                         || (detection_changed && detection_can_change(path))
                         || record.modified_at != *mtime
                         || record.size != *size
@@ -2315,6 +2337,7 @@ impl TokenSave {
                         && !legacy_java(path)
                         && !legacy_c(path)
                         && !legacy_python(path)
+                        && !legacy_js(path)
                     {
                         // mtime changed but content identical (e.g. touch) —
                         // update stored mtime so we skip it next time
@@ -2711,6 +2734,11 @@ impl TokenSave {
         if backfill_python {
             self.db
                 .set_metadata(PYTHON_IMPORT_METADATA, PYTHON_IMPORT_REVISION)
+                .await?;
+        }
+        if backfill_js {
+            self.db
+                .set_metadata(JS_EXTRACTION_METADATA, JS_EXTRACTION_REVISION)
                 .await?;
         }
 

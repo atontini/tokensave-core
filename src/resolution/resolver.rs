@@ -5,6 +5,7 @@ use std::path::Path;
 mod cpp;
 mod frameworks;
 mod java;
+mod js_classes;
 mod python_imports;
 mod rust_modules;
 
@@ -865,6 +866,7 @@ pub struct ReferenceResolver<'a> {
     swift_package_roots: HashSet<&'a str>,
     java: java::JavaIndex<'a>,
     python: python_imports::PythonModules<'a>,
+    js_classes: js_classes::JsClasses<'a>,
     rust_imports: rust_modules::RustImports<'a>,
     cpp_includes: cpp::IncludeIndex<'a>,
     /// Which Rust crates of the project can use each other. Without it, every
@@ -887,6 +889,7 @@ impl<'a> ReferenceResolver<'a> {
         let mut file_nodes: HashMap<&'a str, &'a Node> = HashMap::new();
         let mut java = java::JavaIndex::default();
         let mut python = python_imports::PythonModules::default();
+        let mut js_classes = js_classes::JsClasses::default();
         let mut rust_imports = rust_modules::RustImports::default();
         let mut cpp_includes = cpp::IncludeIndex::default();
 
@@ -907,6 +910,7 @@ impl<'a> ReferenceResolver<'a> {
         for &node in &ordered {
             java.insert(node);
             python.insert(node);
+            js_classes.insert(node);
             rust_imports.insert(node);
             cpp_includes.insert(node);
             node_id_cache.insert(node.id.as_str(), node);
@@ -1031,6 +1035,7 @@ impl<'a> ReferenceResolver<'a> {
             file_nodes,
             java,
             python,
+            js_classes,
             rust_imports,
             cpp_includes,
             rust_crates: RustCrates::default(),
@@ -1059,6 +1064,9 @@ impl<'a> ReferenceResolver<'a> {
         }
         if let Some(evidence) = ImportEvidence::decode(&uref.reference_name) {
             return self.resolve_python_import(uref, evidence);
+        }
+        if let Some(class) = js_classes::module_class(uref) {
+            return self.resolve_js_module_class(uref, class);
         }
         if uref.reference_kind == EdgeKind::Uses
             && lang_from_path(&uref.file_path) == "java"
@@ -1560,6 +1568,7 @@ impl<'a> ReferenceResolver<'a> {
                     || self.is_csharp_new_candidate(uref)
                     // A package can export a declaration under another name.
                     || ImportEvidence::decode(&uref.reference_name).is_some()
+                    || js_classes::module_class(uref).is_some()
             });
 
         let results: Vec<_> = candidates
