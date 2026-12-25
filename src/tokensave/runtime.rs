@@ -725,6 +725,18 @@ mod tests {
         assert_refresh_waits("python_import_revision", files, "def f(a): ...\n").await;
     }
 
+    /// The same holds for Go files (#132).
+    #[tokio::test]
+    async fn unchanged_go_files_do_not_count_toward_the_limit() {
+        let files = ["one.go", "three.go", "two.go"];
+        assert_refresh_waits(
+            "go_extraction_revision",
+            files,
+            "package p\n\ntype Q interface{ S() }\n",
+        )
+        .await;
+    }
+
     async fn assert_refresh_waits(revision: &str, files: [&str; 3], source: &str) {
         let tmp = tempfile::tempdir().unwrap();
         let initial = project(tmp.path()).await;

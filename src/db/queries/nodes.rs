@@ -1116,6 +1116,8 @@ impl Database {
     /// A Java `import static` keeps its signature so the resolver can tell it
     /// from a type import with the same name. A Python import that binds
     /// another name than the declaration's keeps its statement too.
+    /// Go struct methods, fields and type aliases keep theirs so typed
+    /// receiver resolution can match receivers, field chains and aliases (#132).
     pub async fn get_all_nodes_for_resolution(&self) -> Result<Vec<Node>> {
         let mut rows = self
             .conn()
@@ -1147,6 +1149,9 @@ impl Database {
                          THEN signature
                          WHEN file_path LIKE '%.java' AND kind = 'use'
                               AND signature LIKE 'import%static%'
+                         THEN signature
+                         WHEN file_path LIKE '%.go'
+                              AND kind IN ('struct_method', 'field', 'type_alias')
                          THEN signature
                          WHEN kind IN ('function', 'method', 'abstract_method', 'constructor',
                                        'template')
