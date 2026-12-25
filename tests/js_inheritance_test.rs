@@ -415,3 +415,432 @@ async fn an_existing_index_gets_the_links_with_the_next_sync() {
     let again = project.graph.sync().await.expect("sync");
     assert!(again.modified_paths.is_empty());
 }
+
+#[tokio::test]
+async fn anonymous_classes_do_not_cross_link_this_calls() {
+    let project = Project::new(&[
+        ("a/plugin.js", "module.exports = class { apply() {} };\n"),
+        (
+            "z/other.js",
+            "module.exports = class { run() { this.apply(); } };\n",
+        ),
+        (
+            "z/has_own.js",
+            "module.exports = class { run() { this.apply(); } apply() {} };\n",
+        ),
+        (
+            "dir/a.js",
+            "module.exports = class { apply() {} };\n",
+        ),
+        (
+            "dir/z.js",
+            "module.exports = class { run() { this.apply(); } };\n",
+        ),
+        (
+            "same.js",
+            "module.exports = class { m() {} };\nmodule.exports = class { run() { this.m(); } };\nconst arr = [class { n() {} }, class { go() { this.n(); } }];\n",
+        ),
+    ])
+    .await;
+
+    let call_edges = |nodes: &[tokensave_core::types::Node],
+                      edges: &[tokensave_core::types::Edge]| {
+        let label = |id: &str| {
+            let node = nodes.iter().find(|n| n.id == id).expect("node");
+            format!("{}:{}", node.file_path, node.name)
+        };
+        let mut calls: Vec<_> = edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| format!("{} -> {}", label(&e.source), label(&e.target)))
+            .collect();
+        calls.sort();
+        calls
+    };
+
+    let nodes = project.graph.get_all_nodes().await.expect("nodes");
+    let edges = project.graph.get_all_edges().await.expect("edges");
+    let calls = call_edges(&nodes, &edges);
+    assert_eq!(
+        calls,
+        ["z/has_own.js:run -> z/has_own.js:apply"],
+        "{calls:?}"
+    );
+
+    // Verify incremental sync produces the exact same call graph.
+    let updated = "module.exports = class { run() { this.apply(); } };\n// touched\n";
+    write(project.root(), "z/other.js", updated);
+    project.graph.sync().await.expect("sync");
+    let nodes = project.graph.get_all_nodes().await.expect("nodes");
+    let edges = project.graph.get_all_edges().await.expect("edges");
+    let synced_calls = call_edges(&nodes, &edges);
+    assert_eq!(synced_calls, calls);
+}
+
+#[test]
+fn anonymous_legacy_qualified_ref_never_cross_links_via_suffix_cache() {
+    use tokensave_core::resolution::ReferenceResolver;
+    use tokensave_core::types::{Node, NodeKind, UnresolvedRef, Visibility};
+
+    fn node(
+        id: &str,
+        kind: NodeKind,
+        name: &str,
+        qn: &str,
+        file: &str,
+        parent: Option<&str>,
+    ) -> Node {
+        Node {
+            id: id.to_string(),
+            kind,
+            name: name.to_string(),
+            qualified_name: qn.to_string(),
+            file_path: file.to_string(),
+            start_line: 0,
+            attrs_start_line: 0,
+            end_line: 0,
+            start_column: 0,
+            end_column: 0,
+            signature: None,
+            docstring: None,
+            visibility: Visibility::Private,
+            is_async: false,
+            branches: 0,
+            loops: 0,
+            returns: 0,
+            max_nesting: 0,
+            unsafe_blocks: 0,
+            unchecked_calls: 0,
+            assertions: 0,
+            cognitive_complexity: 0,
+            distinct_operators: 0,
+            distinct_operands: 0,
+            total_operators: 0,
+            total_operands: 0,
+            updated_at: 0,
+            parent_id: parent.map(str::to_string),
+        }
+    }
+
+    let nodes = vec![
+        node(
+            "class:a",
+            NodeKind::Class,
+            "<anonymous>",
+            "a/plugin.js::<anonymous>",
+            "a/plugin.js",
+            None,
+        ),
+        node(
+            "m:a_apply",
+            NodeKind::Method,
+            "apply",
+            "a/plugin.js::<anonymous>::apply",
+            "a/plugin.js",
+            Some("class:a"),
+        ),
+        node(
+            "class:z",
+            NodeKind::Class,
+            "<anonymous>",
+            "z/other.js::<anonymous>",
+            "z/other.js",
+            None,
+        ),
+        node(
+            "m:z_run",
+            NodeKind::Method,
+            "run",
+            "z/other.js::<anonymous>::run",
+            "z/other.js",
+            Some("class:z"),
+        ),
+        node(
+            "class:own",
+            NodeKind::Class,
+            "<anonymous>",
+            "z/has_own.js::<anonymous>",
+            "z/has_own.js",
+            None,
+        ),
+        node(
+            "m:own_run",
+            NodeKind::Method,
+            "run",
+            "z/has_own.js::<anonymous>::run",
+            "z/has_own.js",
+            Some("class:own"),
+        ),
+        node(
+            "m:own_apply",
+            NodeKind::Method,
+            "apply",
+            "z/has_own.js::<anonymous>::apply",
+            "z/has_own.js",
+            Some("class:own"),
+        ),
+    ];
+    let resolver = ReferenceResolver::from_nodes(&nodes);
+
+    let cross_file = UnresolvedRef {
+        from_node_id: "m:z_run".to_string(),
+        reference_name: "<anonymous>::apply".to_string(),
+        reference_kind: EdgeKind::Calls,
+        line: 0,
+        column: 0,
+        file_path: "z/other.js".to_string(),
+    };
+    assert!(resolver.resolve_one(&cross_file).is_none());
+
+    let own_class = UnresolvedRef {
+        from_node_id: "m:own_run".to_string(),
+        reference_name: "<anonymous>::apply".to_string(),
+        reference_kind: EdgeKind::Calls,
+        line: 0,
+        column: 0,
+        file_path: "z/has_own.js".to_string(),
+    };
+    let resolved = resolver.resolve_one(&own_class).expect("own-class method");
+    assert_eq!(resolved.target_node_id, "m:own_apply");
+}
+
+#[tokio::test]
+async fn barrel_reexports_follow_real_exports_without_external_fallback() {
+    let project = Project::new(&[
+        ("test/fixtures/fake.js", "export class ExternalBase {}\nexport class ExternalCjs {}\nexport class DestExt {}\n"),
+        ("reexport_ext.js", "export { ExternalBase } from 'external-npm-pkg';\n"),
+        ("reexport_cjs_ext.js", "const ExternalCjs = require('external-npm-pkg');\nmodule.exports = { ExternalCjs };\n"),
+        ("reexport_dest_ext.js", "const { DestExt } = require('external-npm-pkg');\nmodule.exports = { DestExt };\n"),
+        ("real.js", "export class SiblingBase {}\nexport class Internal {}\n"),
+        ("def.js", "export default class DefaultImpl {}\n"),
+        ("star.js", "export class StarBase {}\n"),
+        (
+            "barrel.js",
+            "export class Helper {}\nexport { SiblingBase } from './real.js';\nexport { Internal as AliasedBase } from './real.js';\nexport { default as DefaultAsBase } from './def.js';\nexport * from './star.js';\n",
+        ),
+        ("shadow_src.js", "export class Shadowed {}\nexport class UnexportedShadow {}\n"),
+        (
+            "shadow.js",
+            "export let Shadowed = 1;\nlet UnexportedShadow = 1;\nexport * from './shadow_src.js';\n",
+        ),
+        ("cjs_target.js", "class TargetNamed {}\nmodule.exports = { TargetNamed };\n"),
+        ("cjs_def.js", "class DefClass {}\nmodule.exports = DefClass;\n"),
+        ("cjs_barrel.js", "module.exports = require('./cjs_target.js');\n"),
+        ("cjs_def_barrel.js", "module.exports = require('./cjs_def.js');\n"),
+        ("cjs_prop.js", "exports.PropBase = require('./cjs_target.js').TargetNamed;\n"),
+        ("cjs_let.js", "let LetReq = require('./cjs_def.js');\nmodule.exports = { LetReq };\n"),
+        ("cjs_var.js", "var VarReq = require('./cjs_def.js');\nmodule.exports = { VarReq };\n"),
+        ("cjs_comment.js", "const CommentReq /* c */ = /* c */ require('./cjs_def.js');\nmodule.exports = { CommentReq };\n"),
+        ("cycle_a.js", "export * from './cycle_b.js';\nexport { Missing } from './cycle_b.js';\n"),
+        ("cycle_b.js", "export * from './cycle_a.js';\nexport { Missing } from './cycle_a.js';\n"),
+        (
+            "use.js",
+            "import { ExternalBase } from './reexport_ext.js';\nimport { ExternalCjs } from './reexport_cjs_ext.js';\nimport { DestExt } from './reexport_dest_ext.js';\nimport { SiblingBase, AliasedBase, DefaultAsBase, StarBase } from './barrel.js';\nimport { Shadowed, UnexportedShadow } from './shadow.js';\nimport { TargetNamed } from './cjs_barrel.js';\nimport DefViaBarrel from './cjs_def_barrel.js';\nimport { PropBase } from './cjs_prop.js';\nimport { LetReq } from './cjs_let.js';\nimport { VarReq } from './cjs_var.js';\nimport { CommentReq } from './cjs_comment.js';\nimport { Missing } from './cycle_a.js';\nclass A extends ExternalBase {}\nclass B extends ExternalCjs {}\nclass C extends DestExt {}\nclass D extends SiblingBase {}\nclass E extends AliasedBase {}\nclass F extends DefaultAsBase {}\nclass G extends StarBase {}\nclass H extends Shadowed {}\nclass I extends UnexportedShadow {}\nclass J extends TargetNamed {}\nclass K extends DefViaBarrel {}\nclass L extends PropBase {}\nclass M extends LetReq {}\nclass N extends VarReq {}\nclass O extends CommentReq {}\nclass P extends Missing {}\n",
+        ),
+    ])
+    .await;
+
+    let expected = [
+        "use.js:D > real.js:SiblingBase",
+        "use.js:E > real.js:Internal",
+        "use.js:F > def.js:DefaultImpl",
+        "use.js:G > star.js:StarBase",
+        "use.js:I > shadow_src.js:UnexportedShadow",
+        "use.js:J > cjs_target.js:TargetNamed",
+        "use.js:K > cjs_def.js:DefClass",
+        "use.js:L > cjs_target.js:TargetNamed",
+        "use.js:M > cjs_def.js:DefClass",
+        "use.js:N > cjs_def.js:DefClass",
+        "use.js:O > cjs_def.js:DefClass",
+    ];
+    assert_eq!(project.links().await, expected);
+
+    // Sync parity after modifying barrel files, comment-spaced requires, and
+    // leaf files hidden behind aliases or `module.exports = require(...)`.
+    for file in [
+        "barrel.js",
+        "cjs_prop.js",
+        "cjs_comment.js",
+        "shadow.js",
+        "real.js",
+        "def.js",
+        "star.js",
+        "cjs_target.js",
+        "cjs_def.js",
+    ] {
+        let source = fs::read_to_string(project.root().join(file)).expect("read");
+        let changed = format!("// changed\n{source}");
+        assert_eq!(
+            project.change(&[(file, Some(&changed))]).await,
+            expected,
+            "after sync of {file}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn package_specifier_matching_rejects_external_and_matches_workspace_paths() {
+    let project = Project::new(&[
+        ("src/router/base.js", "export default class Router {}\n"),
+        ("src/core/plugin.js", "export class Plugin {}\n"),
+        ("x/a/y/b/z/bar.js", "export class Bar {}\n"),
+        ("packages/pkg/src/foo.js", "export class Foo {}\n"),
+        ("packages/pkg/src/foo.test.js", "export class FooTest {}\n"),
+        ("packages/pkg/src/sub/file.js", "export class Sub {}\n"),
+        (
+            "app/assets/javascripts/discourse/app/routes/discourse.js",
+            "export class DiscourseRoute {}\n",
+        ),
+        (
+            "use.js",
+            "import Router from 'router';\nimport { Plugin } from '@babel/core';\nimport { Bar } from 'a/b';\nimport { Foo } from '@pkg/foo';\nimport { FooTest } from '@pkg/foo';\nimport { Sub } from '@scope/pkg/sub/file';\nimport { DiscourseRoute } from 'discourse/routes/discourse';\nclass A extends Router {}\nclass B extends Plugin {}\nclass C extends Bar {}\nclass D extends Foo {}\nclass E extends FooTest {}\nclass F extends Sub {}\nclass G extends DiscourseRoute {}\n",
+        ),
+    ])
+    .await;
+
+    assert_eq!(
+        project.links().await,
+        [
+            "use.js:D > packages/pkg/src/foo.js:Foo",
+            "use.js:F > packages/pkg/src/sub/file.js:Sub",
+            "use.js:G > app/assets/javascripts/discourse/app/routes/discourse.js:DiscourseRoute",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn commonjs_export_precedence_and_class_substring_targets() {
+    let project = Project::new(&[
+        (
+            "mod.js",
+            "exports.Other = class Base {};\nexports.Base = class Impl {};\nexports.subclass = class SubImpl {};\nmodule.exports.my_class = class MyClassImpl {};\n",
+        ),
+        ("only_other.js", "exports.Other = class OnlyBase {};\n"),
+        (
+            "use.js",
+            "const { Base, Other, subclass, my_class } = require('./mod.js');\nconst { OnlyBase } = require('./only_other.js');\nclass A extends Base {}\nclass B extends Other {}\nclass C extends subclass {}\nclass D extends my_class {}\nclass E extends OnlyBase {}\n",
+        ),
+    ])
+    .await;
+
+    let expected = [
+        "use.js:A > mod.js:Impl",
+        "use.js:B > mod.js:Base",
+        "use.js:C > mod.js:SubImpl",
+        "use.js:D > mod.js:MyClassImpl",
+    ];
+    assert_eq!(project.links().await, expected);
+
+    let changed = format!(
+        "// changed\n{}",
+        fs::read_to_string(project.root().join("mod.js")).expect("read")
+    );
+    assert_eq!(
+        project.change(&[("mod.js", Some(&changed))]).await,
+        expected
+    );
+}
+
+#[tokio::test]
+async fn extraction_handles_export_var_assignment_calls_builtins_and_vue_order() {
+    let project = Project::new(&[
+        ("base.js", "export class Base {}\n"),
+        ("var_export.js", "import { Base } from './base.js';\nexport var VarCls = class extends Base {};\n"),
+        (
+            "assign_calls.js",
+            "function mixin(b) { return b; }\nfunction make() {}\nclass B {}\nexports.A = class extends mixin(B) {\n  field = make();\n  run() { make(); }\n};\n",
+        ),
+        ("user_error.js", "class Error {}\n"),
+        ("classic.js", "class MyErr extends Error {}\n"),
+        ("local_error.js", "class Error {}\nclass LocalErr extends Error {}\n"),
+        (
+            "reversed.vue",
+            "<script setup>\nclass A extends Base {}\n</script>\n<script>\nimport { Base } from './base.js';\n</script>\n",
+        ),
+    ])
+    .await;
+
+    assert_eq!(
+        project.links().await,
+        [
+            "local_error.js:LocalErr > local_error.js:Error",
+            "reversed.vue:A > base.js:Base",
+            "var_export.js:VarCls > base.js:Base",
+        ]
+    );
+
+    let nodes = project.graph.get_all_nodes().await.expect("nodes");
+    let edges = project.graph.get_all_edges().await.expect("edges");
+    let name = |id: &str| {
+        let n = nodes.iter().find(|n| n.id == id).expect("node");
+        (n.file_path.as_str(), n.name.as_str())
+    };
+    let mut assign_calls: Vec<_> = edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Calls && name(&e.source).0 == "assign_calls.js")
+        .map(|e| (name(&e.source).1, name(&e.target).1))
+        .collect();
+    assign_calls.sort_unstable();
+    assert_eq!(
+        assign_calls,
+        [("A", "make"), ("A", "mixin"), ("run", "make")]
+    );
+}
+
+#[tokio::test]
+async fn js_backfill_ignores_extensionless_names() {
+    let project = Project::new(&[
+        ("base.js", "export class Base {}\n"),
+        (
+            "use.js",
+            "import { Base } from './base.js';\nclass Sub extends Base {}\n",
+        ),
+        ("comp.vue", "<script>\nclass V {}\n</script>\n"),
+        ("js", "class Plain {}\n"),
+        ("vue", "class PlainVue {}\n"),
+    ])
+    .await;
+
+    for statement in [
+        "DELETE FROM metadata WHERE key = 'js_extraction_revision'",
+        "DELETE FROM edges WHERE kind = 'extends'",
+        "DELETE FROM unresolved_refs WHERE reference_kind = 'extends'",
+    ] {
+        project
+            .graph
+            .db()
+            .conn()
+            .execute(statement, ())
+            .await
+            .expect("age the index");
+    }
+
+    let mut refreshed = project.graph.sync().await.expect("sync").modified_paths;
+    refreshed.sort();
+    assert_eq!(refreshed, ["base.js", "comp.vue", "use.js"]);
+    assert_eq!(project.links().await, ["use.js:Sub > base.js:Base"]);
+}
+
+#[tokio::test]
+async fn large_js_file_with_many_class_expressions_resolves_cleanly() {
+    use std::fmt::Write as _;
+
+    let mut big = String::from("export class Base {}\n");
+    for i in 0..1_000 {
+        let _ = writeln!(
+            big,
+            "export const C{i} = class extends Base {{ m() {{}} }};"
+        );
+    }
+    let mut use_big = String::from("import {\n");
+    for i in 0..200 {
+        let _ = writeln!(use_big, "  C{i},");
+    }
+    use_big.push_str("} from './big.js';\n");
+    for i in 0..200 {
+        let _ = writeln!(use_big, "class U{i} extends C{i} {{}}");
+    }
+
+    let project = Project::new(&[("big.js", &big), ("use_big.js", &use_big)]).await;
+    assert_eq!(project.links().await.len(), 1_200);
+}

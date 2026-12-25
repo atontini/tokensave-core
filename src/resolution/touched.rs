@@ -125,6 +125,8 @@ pub struct TouchedSet {
     csharp_changed: bool,
     java_changed: bool,
     python: TouchedPython,
+    /// Barrel files that transitively re-export any file touched this sync.
+    js_reexporters: HashSet<String>,
 }
 
 impl TouchedSet {
@@ -158,6 +160,15 @@ impl TouchedSet {
     /// all nodes of the graph.
     pub(crate) fn follow_python_imports(&mut self, nodes: &[Node]) {
         self.python.follow(nodes, &self.names);
+    }
+
+    /// Extends the touched set with JavaScript barrel files that transitively
+    /// re-export any file touched in this sync (#135).
+    pub(crate) fn follow_js_reexports(
+        &mut self,
+        resolver: &super::resolver::ReferenceResolver<'_>,
+    ) {
+        self.js_reexporters = resolver.affected_js_reexporters(&self.names, &self.files);
     }
 
     /// Records nodes that were inserted or deleted this sync.
@@ -223,7 +234,9 @@ impl TouchedSet {
                 super::js_specifier::referenced_module(reference_name).unwrap_or(reference_name),
             )
                 .iter()
-                .any(|candidate| self.names.contains(candidate))
+                .any(|candidate| {
+                    self.names.contains(candidate) || self.js_reexporters.contains(candidate)
+                })
     }
 
     /// The files whose references were re-extracted this sync.

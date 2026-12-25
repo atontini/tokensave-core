@@ -103,10 +103,12 @@ const EXTENSIONLESS_SUFFIXES: &[&str] = &[
 /// script blocks the TypeScript extractor handles.
 #[must_use]
 pub fn is_js_family_importer(path: &str) -> bool {
-    matches!(
-        extension(path),
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte" | "astro"
-    )
+    let ext = extension(path);
+    [
+        "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "vue", "svelte", "astro",
+    ]
+    .iter()
+    .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
 /// Whether `specifier` is relative (`./x`, `../x`, `.` or `..`) rather than a
@@ -155,9 +157,13 @@ pub fn relative_module_candidates(importer: &str, specifier: &str) -> Vec<String
         return out;
     }
 
-    let ts_importer = matches!(extension(importer), "ts" | "tsx" | "mts" | "cts");
+    let importer_ext = extension(importer);
+    let ts_importer = ["ts", "tsx", "mts", "cts"]
+        .iter()
+        .any(|candidate| importer_ext.eq_ignore_ascii_case(candidate));
     let file_name = target.rsplit('/').next().unwrap_or(&target);
-    let mapped: Option<(&str, &[&str])> = match extension(file_name) {
+    let file_ext = extension(file_name).to_ascii_lowercase();
+    let mapped: Option<(&str, &[&str])> = match file_ext.as_str() {
         "js" => Some(("js", &[".ts", ".tsx", ".d.ts"])),
         "jsx" => Some(("jsx", &[".tsx"])),
         "mjs" => Some(("mjs", &[".mts", ".d.mts"])),
@@ -288,6 +294,22 @@ mod tests {
         assert_eq!(
             relative_module_candidates("src/a/b.ts", "..")[0],
             "src/index.ts"
+        );
+    }
+
+    #[test]
+    fn uppercase_extensions_match_js_family() {
+        assert!(is_js_family_importer("upper.JS"));
+        assert!(is_js_family_importer("comp.VUE"));
+        assert!(!is_js_family_importer("js"));
+        assert!(!is_js_family_importer("vue"));
+        assert_eq!(
+            relative_module_candidates("use.JS", "./base.JS")[0],
+            "base.JS"
+        );
+        assert_eq!(
+            relative_module_candidates("use.TS", "./base.JS")[0],
+            "base.ts"
         );
     }
 }

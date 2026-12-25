@@ -1242,6 +1242,21 @@ impl<'a> ReferenceResolver<'a> {
             }
         }
 
+        // Anonymous JavaScript/TypeScript class expressions share the placeholder
+        // name `<anonymous>`, so `<anonymous>::<method>` must never resolve via
+        // `suffix_cache` across files or sibling anonymous classes (#135).
+        if uref.reference_kind == EdgeKind::Calls
+            && super::js_specifier::is_js_family_importer(&uref.file_path)
+            && (uref.reference_name.starts_with("<anonymous>::")
+                || uref.reference_name.contains("::<anonymous>::"))
+        {
+            let method = uref
+                .reference_name
+                .rsplit_once("::")
+                .map_or("", |(_, method)| method);
+            return self.resolve_js_anonymous_this_call(uref, method);
+        }
+
         // Strategy 1: qualified name match (`::`-separated paths, e.g. Rust's
         // `Type::method`, `Self::method`, C++ `Class::method`, PHP `A::b`).
         if uref.reference_name.contains("::") {
@@ -1306,6 +1321,23 @@ impl<'a> ReferenceResolver<'a> {
             {
                 let bare_method = split_swift_call_selector(simple_name).0;
                 return self.try_swift_dotted_match(uref, bare_method);
+            }
+            // `this.<method>()` inside a JS/TS anonymous class expression must
+            // only resolve to a method on that exact enclosing class node,
+            // never to a sibling anonymous class or another file (#135).
+            if simple_name != uref.reference_name
+                && uref.reference_kind == EdgeKind::Calls
+                && super::js_specifier::is_js_family_importer(&uref.file_path)
+            {
+                if let Some(method) = uref
+                    .reference_name
+                    .strip_prefix("this.")
+                    .filter(|method| !method.contains('.'))
+                {
+                    if self.is_in_js_anonymous_class(&uref.from_node_id) {
+                        return self.resolve_js_anonymous_this_call(uref, method);
+                    }
+                }
             }
             if simple_name != uref.reference_name {
                 if let Some(resolved) = self.try_exact_name_match_scoped(

@@ -1917,6 +1917,7 @@ impl TokenSave {
             let rust_crates_fingerprint = rust_crates.fingerprint().to_string();
             touched.follow_python_imports(&all_nodes);
             let resolver = ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
+            touched.follow_js_reexports(&resolver);
             crate::memstats::record("sync:resolve:build_caches");
             // Paged rather than materialised (#482), and narrowed to the
             // references this sync could have changed (#484).
@@ -2650,6 +2651,7 @@ impl TokenSave {
                 let mut caches_span = crate::profile::span(ResolvePhase::BuildCaches);
                 let resolver =
                     ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
+                touched.follow_js_reexports(&resolver);
                 caches_span.add_rows(all_nodes.len() as u64, 0);
                 caches_span.finish();
                 crate::memstats::record("sync:resolve:build_caches");
