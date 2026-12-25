@@ -3,12 +3,20 @@
 /// Parses Rust source files and emits nodes and edges for the code graph.
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use tree_sitter::{Node as TsNode, Parser, Tree};
+use tree_sitter::{Node as TsNode, Parser, Range, Tree};
 
 use crate::extraction::complexity::{count_complexity, RUST_COMPLEXITY};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
+
+/// Maximum nesting depth when re-parsing item-position macro invocations.
+const MAX_MACRO_ITEM_DEPTH: usize = 8;
+
+/// Rust keywords that can introduce a module-, impl-, or trait-level item.
+const RUST_ITEM_KEYWORDS: &[&str] = &[
+    "fn", "struct", "enum", "trait", "impl", "use", "const", "static", "type", "mod",
+];
 
 /// Extracts code graph nodes and edges from Rust source files using tree-sitter.
 pub struct RustExtractor;
@@ -28,10 +36,16 @@ struct ExtractionState {
     file_path: String,
     source: Vec<u8>,
     timestamp: u64,
+    /// Whether item-position macro invocations should be re-parsed as Rust items.
+    expand_item_macros: bool,
+    /// Current nesting depth while re-parsing item-position macro invocations.
+    macro_depth: usize,
+    /// Lazily initialized parser reused across item-position macro invocations.
+    macro_parser: Option<Parser>,
 }
 
 impl ExtractionState {
-    fn new(file_path: &str, source: &str) -> Self {
+    fn new(file_path: &str, source: &str, expand_item_macros: bool) -> Self {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -45,6 +59,9 @@ impl ExtractionState {
             file_path: file_path.to_string(),
             source: source.as_bytes().to_vec(),
             timestamp,
+            expand_item_macros,
+            macro_depth: 0,
+            macro_parser: None,
         }
     }
 
@@ -86,7 +103,7 @@ impl RustExtractor {
 
     fn extract_with_grammar(file_path: &str, source: &str, grammar: &str) -> ExtractionResult {
         let start = Instant::now();
-        let mut state = ExtractionState::new(file_path, source);
+        let mut state = ExtractionState::new(file_path, source, grammar == "rust");
 
         let tree = match Self::parse_source(source, grammar) {
             Ok(tree) => tree,
@@ -180,6 +197,8 @@ impl RustExtractor {
             "static_item" => Self::visit_static(state, node),
             "type_item" => Self::visit_type_alias(state, node),
             "mod_item" => Self::visit_module(state, node),
+            // Macro definitions hold pattern/expansion templates, never live items.
+            "macro_definition" => {}
             "macro_invocation" => Self::visit_macro_invocation(state, node),
             _ => {
                 // For other node types, recurse into children to find nested items.
@@ -963,7 +982,10 @@ impl RustExtractor {
         state.node_stack.pop();
     }
 
-    /// Record a macro invocation as an unresolved call reference.
+    /// Record a macro invocation as an unresolved call reference and, for
+    /// item-position Rust macros whose body parses cleanly as Rust items (or
+    /// `cfg_if!`-style conditional item branches), extract those items with
+    /// their original file coordinates.
     fn visit_macro_invocation(state: &mut ExtractionState, node: TsNode<'_>) {
         let macro_name = node.child_by_field_name("macro").map_or_else(
             || {
@@ -986,6 +1008,59 @@ impl RustExtractor {
                 file_path: state.file_path.clone(),
             });
         }
+
+        if !state.expand_item_macros
+            || state.macro_depth >= MAX_MACRO_ITEM_DEPTH
+            || !is_item_macro_position(node)
+        {
+            return;
+        }
+        let Some(token_tree) = find_token_tree(node) else {
+            return;
+        };
+        if let Some(branches) = cfg_if_branch_ranges(token_tree, &state.source) {
+            for branch in branches {
+                Self::parse_and_visit_macro_range(state, branch);
+            }
+        } else if let Some(inner) = token_tree_inner_range(token_tree) {
+            Self::parse_and_visit_macro_range(state, inner);
+        }
+    }
+
+    /// Re-parse `range` within `state.source` as Rust items so tree-sitter
+    /// preserves original byte offsets, line numbers, and columns.
+    fn parse_and_visit_macro_range(state: &mut ExtractionState, range: Range) {
+        let Some(slice) = state.source.get(range.start_byte..range.end_byte) else {
+            return;
+        };
+        if !may_contain_rust_item(slice) {
+            return;
+        }
+        if state.macro_parser.is_none() {
+            let mut parser = Parser::new();
+            let language = crate::extraction::ts_provider::language("rust");
+            if parser.set_language(&language).is_err() {
+                return;
+            }
+            state.macro_parser = Some(parser);
+        }
+        let Some(parser) = state.macro_parser.as_mut() else {
+            return;
+        };
+        if parser.set_included_ranges(&[range]).is_err() {
+            return;
+        }
+        let Some(tree) = parser.parse(&state.source, None) else {
+            return;
+        };
+        let root = tree.root_node();
+        if root.has_error() || root.named_child_count() == 0 || !all_valid_macro_root_children(root)
+        {
+            return;
+        }
+        state.macro_depth += 1;
+        Self::visit_children(state, root);
+        state.macro_depth -= 1;
     }
 
     // ----------------------------
@@ -1952,6 +2027,229 @@ impl crate::extraction::LanguageExtractor for RattleExtractor {
     fn extract(&self, file_path: &str, source: &str) -> ExtractionResult {
         RustExtractor::extract_with_grammar(file_path, source, "rattle")
     }
+}
+
+/// Returns whether `node` appears directly where Rust permits item declarations.
+///
+/// Restricting macro re-parsing to `source_file` and `declaration_list` skips
+/// expression/statement macros and `macro_rules!` template bodies.
+fn is_item_macro_position(node: TsNode<'_>) -> bool {
+    matches!(
+        node.parent().map(|parent| parent.kind()),
+        Some("source_file" | "declaration_list")
+    )
+}
+
+/// Returns the argument `token_tree` child of a `macro_invocation`.
+fn find_token_tree(node: TsNode<'_>) -> Option<TsNode<'_>> {
+    let mut cursor = node.walk();
+    let result = node
+        .children(&mut cursor)
+        .find(|child| child.kind() == "token_tree");
+    drop(cursor);
+    result
+}
+
+/// Returns the range strictly inside matching `{ }`, `( )`, or `[ ]` delimiters
+/// of a `token_tree`, or `None` if delimiters are missing, mismatched, or empty.
+fn token_tree_inner_range(token_tree: TsNode<'_>) -> Option<Range> {
+    let open = token_tree.child(0)?;
+    let last_index = u32::try_from(token_tree.child_count().checked_sub(1)?).ok()?;
+    let close = token_tree.child(last_index)?;
+    if !matches!(
+        (open.kind(), close.kind()),
+        ("{", "}") | ("(", ")") | ("[", "]")
+    ) {
+        return None;
+    }
+    let start_byte = open.end_byte();
+    let end_byte = close.start_byte();
+    if start_byte >= end_byte {
+        return None;
+    }
+    Some(Range {
+        start_byte,
+        end_byte,
+        start_point: open.end_position(),
+        end_point: close.start_position(),
+    })
+}
+
+/// If `token_tree` matches `cfg_if!`'s `if #[...] { ... } (else if #[...] { ... })* (else { ... })?`
+/// form, returns the inner range of each branch block.
+fn cfg_if_branch_ranges(token_tree: TsNode<'_>, source: &[u8]) -> Option<Vec<Range>> {
+    let count = u32::try_from(token_tree.child_count()).ok()?;
+    if count < 3 {
+        return None;
+    }
+    let open = token_tree.child(0)?;
+    let close = token_tree.child(count - 1)?;
+    if !matches!(
+        (open.kind(), close.kind()),
+        ("{", "}") | ("(", ")") | ("[", "]")
+    ) {
+        return None;
+    }
+
+    let mut tokens = Vec::new();
+    for i in 1..(count - 1) {
+        let child = token_tree.child(i)?;
+        if !matches!(child.kind(), "line_comment" | "block_comment") {
+            tokens.push(child);
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut branches = Vec::new();
+    let mut i = 0;
+    loop {
+        if i == 0 {
+            if !is_keyword_text(tokens.get(i)?, source, "if") {
+                return None;
+            }
+            i += 1;
+            i = skip_cfg_if_attrs(&tokens, i)?;
+        } else {
+            if !is_keyword_text(tokens.get(i)?, source, "else") {
+                return None;
+            }
+            i += 1;
+            if tokens
+                .get(i)
+                .is_some_and(|tok| is_keyword_text(tok, source, "if"))
+            {
+                i += 1;
+                i = skip_cfg_if_attrs(&tokens, i)?;
+            } else {
+                let block = *tokens.get(i)?;
+                if !is_braced_token_tree(block) {
+                    return None;
+                }
+                if let Some(inner) = token_tree_inner_range(block) {
+                    branches.push(inner);
+                }
+                i += 1;
+                return (i == tokens.len()).then_some(branches);
+            }
+        }
+
+        let block = *tokens.get(i)?;
+        if !is_braced_token_tree(block) {
+            return None;
+        }
+        if let Some(inner) = token_tree_inner_range(block) {
+            branches.push(inner);
+        }
+        i += 1;
+        if i == tokens.len() {
+            return Some(branches);
+        }
+    }
+}
+
+/// Advances past one or more `# [ ... ]` attribute token sequences inside `cfg_if!`.
+fn skip_cfg_if_attrs(tokens: &[TsNode<'_>], mut i: usize) -> Option<usize> {
+    let mut saw_attr = false;
+    while i < tokens.len() {
+        if tokens[i].kind() == "attribute_item" {
+            saw_attr = true;
+            i += 1;
+        } else if i + 1 < tokens.len()
+            && tokens[i].kind() == "#"
+            && is_bracketed_token_tree(tokens[i + 1])
+        {
+            saw_attr = true;
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    saw_attr.then_some(i)
+}
+
+fn is_keyword_text(node: &TsNode<'_>, source: &[u8], expected: &str) -> bool {
+    (node.kind() == expected || node.kind() == "identifier")
+        && source
+            .get(node.start_byte()..node.end_byte())
+            .is_some_and(|bytes| bytes == expected.as_bytes())
+}
+
+/// Rejects expression-like trees (such as `if flag { fn f() {} }`) that
+/// tree-sitter accepts without syntax errors at `source_file` scope even though
+/// they are not valid item declarations.
+fn all_valid_macro_root_children(root: TsNode<'_>) -> bool {
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        if !is_valid_macro_root_child(child.kind()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_macro_root_child(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_item"
+            | "function_signature_item"
+            | "struct_item"
+            | "enum_item"
+            | "union_item"
+            | "trait_item"
+            | "impl_item"
+            | "use_declaration"
+            | "const_item"
+            | "static_item"
+            | "type_item"
+            | "mod_item"
+            | "foreign_mod_item"
+            | "extern_crate_declaration"
+            | "macro_definition"
+            | "macro_invocation"
+            | "attribute_item"
+            | "inner_attribute_item"
+            | "line_comment"
+            | "block_comment"
+            | "empty_statement"
+    )
+}
+
+fn is_braced_token_tree(node: TsNode<'_>) -> bool {
+    node.kind() == "token_tree" && node.child(0).is_some_and(|child| child.kind() == "{")
+}
+
+fn is_bracketed_token_tree(node: TsNode<'_>) -> bool {
+    node.kind() == "token_tree" && node.child(0).is_some_and(|child| child.kind() == "[")
+}
+
+/// Fast byte-level pre-filter: returns `true` only if `slice` contains `!`
+/// (possible nested macro) or a word matching a Rust item keyword.
+fn may_contain_rust_item(slice: &[u8]) -> bool {
+    if slice.contains(&b'!') {
+        return true;
+    }
+    let mut i = 0;
+    while i < slice.len() {
+        let byte = slice[i];
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let start = i;
+            i += 1;
+            while i < slice.len() && (slice[i].is_ascii_alphanumeric() || slice[i] == b'_') {
+                i += 1;
+            }
+            if RUST_ITEM_KEYWORDS
+                .iter()
+                .any(|keyword| keyword.as_bytes() == &slice[start..i])
+            {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 /// The path of the type an `impl` block adds to, without generic arguments
