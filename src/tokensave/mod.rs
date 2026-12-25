@@ -139,6 +139,10 @@ pub struct IndexResult {
     /// handles them, as `(extension, file_count)` sorted by count
     /// descending (#345). Known binary/asset extensions are omitted.
     pub skipped_extensions: Vec<(String, usize)>,
+    /// Files that were indexed with a part missing, because the parser could
+    /// not read a declaration, as `(path, reason)`. Only files that this
+    /// operation read are listed.
+    pub partly_indexed: Vec<(String, String)>,
 }
 
 /// Result of an incremental sync operation.
@@ -164,6 +168,10 @@ pub struct SyncResult {
     /// handles them, as `(extension, file_count)` sorted by count
     /// descending (#262, #270). Known binary/asset extensions are omitted.
     pub skipped_extensions: Vec<(String, usize)>,
+    /// Files that were indexed with a part missing, because the parser could
+    /// not read a declaration, as `(path, reason)`. Only files that this
+    /// operation read are listed.
+    pub partly_indexed: Vec<(String, String)>,
 }
 
 /// Returns the current UNIX timestamp in seconds.
