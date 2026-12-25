@@ -5,12 +5,15 @@ use super::tracked_files::list_git_tracked_files;
 use super::*;
 use crate::debug_log::{event, Level};
 use crate::profile::{IndexPhase, ResolvePhase, SyncPhase};
+use crate::resolution::RustCrates;
 
 const RAILS_ROUTE_REFERENCES_METADATA: &str = "rails_route_references_v3";
 const RESOLUTION_PENDING_METADATA: &str = "resolution_pending";
 
 const RUBY_SINGLETON_KIND_METADATA: &str = "ruby_singleton_method_kind_v1";
 const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v3";
+/// Fingerprint of the Rust packages that the references were resolved with.
+const RUST_CRATES_METADATA: &str = "rust_crates";
 // Refresh existing Java rows so bare calls carry overload evidence.
 // Re-extract Java files to mark lambda calls as deferred and record method references as uses.
 const JAVA_CALL_EVIDENCE_REVISION: &str = "6";
@@ -960,13 +963,15 @@ impl TokenSave {
         // inside it.
         crate::cancel::check("index")?;
         let mut ambiguities = Vec::new();
+        let rust_crates = self.load_rust_crates(&all_nodes);
+        let rust_crates_fingerprint = rust_crates.fingerprint().to_string();
         if !all_unresolved.is_empty() {
             let mut pass_span = crate::profile::span(ResolvePhase::PassFullIndex);
             // #253: `from_nodes` borrows from `all_nodes` rather than
             // cloning it into its caches; the remaining peak here is
             // `all_nodes` itself (#306).
             let mut caches_span = crate::profile::span(ResolvePhase::BuildCaches);
-            let resolver = ReferenceResolver::from_nodes(&all_nodes);
+            let resolver = ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
             caches_span.add_rows(all_nodes.len() as u64, 0);
             caches_span.finish();
             crate::memstats::record("index:resolve:build_caches");
@@ -1135,6 +1140,9 @@ impl TokenSave {
 
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
+            .await?;
+        self.db
+            .set_metadata(RUST_CRATES_METADATA, &rust_crates_fingerprint)
             .await?;
         self.name_unnamed_index().await?;
         self.db
@@ -1515,6 +1523,21 @@ impl TokenSave {
             == Some("1"))
     }
 
+    fn load_rust_crates(&self, nodes: &[Node]) -> RustCrates {
+        let files = nodes.iter().filter(|node| node.kind == NodeKind::File);
+        RustCrates::load(
+            &self.project_root,
+            files.map(|node| node.file_path.as_str()),
+        )
+    }
+
+    /// Whether the references in the index were resolved with other Rust
+    /// packages or dependencies, or before they were taken into account.
+    async fn rust_crates_changed(&self, rust_crates: &RustCrates) -> Result<bool> {
+        let stored = self.db.get_metadata(RUST_CRATES_METADATA).await?;
+        Ok(stored.unwrap_or_default() != rust_crates.fingerprint())
+    }
+
     /// Re-propagate build-variant call edges without a whole-graph load (#481).
     ///
     /// The old shape loaded every `annotates` and `calls` edge — and did it
@@ -1854,17 +1877,26 @@ impl TokenSave {
             let all_nodes = self.db.get_all_nodes_for_resolution().await?;
             crate::memstats::set_graph_nodes(all_nodes.len() as u64);
             crate::memstats::record("sync:resolve:load_nodes");
-            let resolver = ReferenceResolver::from_nodes(&all_nodes);
+            let rust_crates = self.load_rust_crates(&all_nodes);
+            let rust_crates_changed = self.rust_crates_changed(&rust_crates).await?;
+            let rust_crates_fingerprint = rust_crates.fingerprint().to_string();
+            let resolver = ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
             crate::memstats::record("sync:resolve:build_caches");
             // Paged rather than materialised (#482), and narrowed to the
             // references this sync could have changed (#484).
-            let incremental = !retry_resolution && incremental_resolution_enabled();
+            let incremental =
+                !retry_resolution && !rust_crates_changed && incremental_resolution_enabled();
             let resolution = self
                 .resolve_all_streamed(&resolver, &touched, incremental)
                 .await?;
             crate::memstats::record("sync:resolve:refs");
             if !incremental || resolution.attempted > 0 {
                 self.persist_sync_resolution(&resolver, &resolution, incremental)
+                    .await?;
+            }
+            if rust_crates_changed {
+                self.db
+                    .set_metadata(RUST_CRATES_METADATA, &rust_crates_fingerprint)
                     .await?;
             }
         }
@@ -1999,7 +2031,7 @@ impl TokenSave {
         self.ensure_current_checkout()?;
         self.validate_manifest()?;
         let dispatch_revision = self.dispatch_revision();
-        let retry_resolution = self.resolution_pending().await?;
+        let resolution_pending = self.resolution_pending().await?;
         write_dirty_sentinel(&self.project_root, &self.dirty_database_name());
         let start = Instant::now();
         // Profiling (#754): see `index_all_with_progress_verbose`.
@@ -2050,6 +2082,11 @@ impl TokenSave {
         ));
 
         crate::cancel::check("sync")?;
+
+        let rust_crates = RustCrates::load(project_root, current_files.iter().map(String::as_str));
+        let rust_crates_fingerprint = rust_crates.fingerprint().to_string();
+        // Changed dependencies can change the target of any Rust reference.
+        let retry_resolution = resolution_pending || self.rust_crates_changed(&rust_crates).await?;
 
         // Load all DB file records into a map for O(1) lookups
         let dispatch_changed = self.dispatch_changed().await?;
@@ -2338,7 +2375,7 @@ impl TokenSave {
 
         let mark_resolution_pending =
             !removed.is_empty() || !stale.is_empty() || !new_files.is_empty() || retry_resolution;
-        if mark_resolution_pending && !retry_resolution {
+        if mark_resolution_pending && !resolution_pending {
             self.db
                 .set_metadata(RESOLUTION_PENDING_METADATA, "1")
                 .await?;
@@ -2523,7 +2560,8 @@ impl TokenSave {
                 crate::memstats::set_graph_nodes(all_nodes.len() as u64);
                 crate::memstats::record("sync:resolve:load_nodes");
                 let mut caches_span = crate::profile::span(ResolvePhase::BuildCaches);
-                let resolver = ReferenceResolver::from_nodes(&all_nodes);
+                let resolver =
+                    ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
                 caches_span.add_rows(all_nodes.len() as u64, 0);
                 caches_span.finish();
                 crate::memstats::record("sync:resolve:build_caches");
@@ -2603,6 +2641,9 @@ impl TokenSave {
 
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
+            .await?;
+        self.db
+            .set_metadata(RUST_CRATES_METADATA, &rust_crates_fingerprint)
             .await?;
         self.name_unnamed_index().await?;
         if mark_resolution_pending {
