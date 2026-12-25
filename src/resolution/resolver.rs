@@ -2,6 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+mod cpp;
 mod frameworks;
 mod java;
 mod rust_modules;
@@ -861,6 +862,7 @@ pub struct ReferenceResolver<'a> {
     swift_package_roots: HashSet<&'a str>,
     java: java::JavaIndex<'a>,
     rust_imports: rust_modules::RustImports<'a>,
+    cpp_includes: cpp::IncludeIndex<'a>,
     /// Which Rust crates of the project can use each other. Without it, every
     /// crate can use every other.
     rust_crates: RustCrates,
@@ -881,6 +883,7 @@ impl<'a> ReferenceResolver<'a> {
         let mut file_nodes: HashMap<&'a str, &'a Node> = HashMap::new();
         let mut java = java::JavaIndex::default();
         let mut rust_imports = rust_modules::RustImports::default();
+        let mut cpp_includes = cpp::IncludeIndex::default();
 
         // Several lookups take the first of equally good candidates, so index
         // the nodes in source order. Database order changes when an edited
@@ -899,6 +902,7 @@ impl<'a> ReferenceResolver<'a> {
         for &node in &ordered {
             java.insert(node);
             rust_imports.insert(node);
+            cpp_includes.insert(node);
             node_id_cache.insert(node.id.as_str(), node);
             if node.kind == NodeKind::File {
                 file_nodes.insert(node.file_path.as_str(), node);
@@ -1021,6 +1025,7 @@ impl<'a> ReferenceResolver<'a> {
             file_nodes,
             java,
             rust_imports,
+            cpp_includes,
             rust_crates: RustCrates::default(),
         }
     }
@@ -1205,6 +1210,18 @@ impl<'a> ReferenceResolver<'a> {
             return self
                 .resolve_java_call(uref)
                 .or_else(|| self.resolve_java_call_on_jvm_type(uref));
+        }
+
+        if let Some((arguments, spelling)) = cpp::decode_call(&uref.reference_name) {
+            return self.resolve_cpp_overload(uref, arguments, spelling);
+        }
+        if uref.reference_kind == EdgeKind::Calls
+            && uref.reference_name.contains("::")
+            && cpp::is_cpp_family(&uref.file_path)
+        {
+            if let Some(resolved) = self.resolve_cpp_qualified_call(uref) {
+                return Some(resolved);
+            }
         }
 
         // Strategy 1: qualified name match (`::`-separated paths, e.g. Rust's
@@ -3330,6 +3347,9 @@ impl<'a> ReferenceResolver<'a> {
         // receiver-qualified sibling at the same site explains any tie (#597).
         if has_typed_receiver_refs(&uref.file_path) && uref.reference_name.contains("::") {
             return None;
+        }
+        if let Some((arguments, spelling)) = cpp::decode_call(&uref.reference_name) {
+            return self.explain_cpp_tie(uref, arguments, spelling);
         }
         let simple_name = simple_ref_name(&uref.reference_name);
         let raw = self.name_cache.get(simple_name)?;

@@ -900,7 +900,7 @@ impl Database {
             let encoded = get_string_lossy(&row, 4).unwrap_or_default();
             out.push(AmbiguousCall {
                 from_node_id: get_string_lossy(&row, 0).unwrap_or_default(),
-                reference_name: get_string_lossy(&row, 1).unwrap_or_default(),
+                reference_name: reference_spelling(&row),
                 file_path: get_string_lossy(&row, 2).unwrap_or_default(),
                 line: row.get::<i64>(3).unwrap_or(0) as u32,
                 column: 0,
@@ -976,7 +976,7 @@ impl Database {
             }
             out.push(AmbiguousCall {
                 from_node_id: get_string_lossy(&row, 0).unwrap_or_default(),
-                reference_name: get_string_lossy(&row, 1).unwrap_or_default(),
+                reference_name: reference_spelling(&row),
                 file_path: get_string_lossy(&row, 2).unwrap_or_default(),
                 line: row.get::<i64>(3).unwrap_or(0) as u32,
                 column: 0,
@@ -1097,6 +1097,9 @@ impl Database {
     /// field stores its whole declaration, initializer included; each row
     /// keeps only the named declarator's type and its private and static
     /// modifiers for resolution.
+    /// C++ functions and constructors that share a name with a call carrying an
+    /// argument count keep theirs: the resolver reads parameter lists and
+    /// default values.
     /// A Java `import static` keeps its signature so the resolver can tell it
     /// from a type import with the same name.
     pub async fn get_all_nodes_for_resolution(&self) -> Result<Vec<Node>> {
@@ -1127,10 +1130,18 @@ impl Database {
                          THEN signature
                          WHEN file_path LIKE '%.java' AND kind = 'use'
                               AND signature LIKE 'import%static%'
+                         THEN signature
+                         WHEN kind IN ('function', 'method', 'abstract_method', 'constructor',
+                                       'template')
+                              AND name IN (SELECT reference_leaf FROM unresolved_refs
+                                           WHERE reference_name >= ?1 AND reference_name < ?2)
                          THEN signature END AS signature,
                     visibility, is_async, branches, loops, returns, max_nesting, unsafe_blocks, unchecked_calls, assertions, updated_at, attrs_start_line, parent_id, cognitive_complexity, distinct_operators, distinct_operands, total_operators, total_operands
                  FROM nodes",
-                (),
+                params![
+                    crate::extraction::cpp_overloads::EVIDENCE_RANGE_START,
+                    crate::extraction::cpp_overloads::EVIDENCE_RANGE_END
+                ],
             )
             .await
             .map_err(|e| TokenSaveError::Database {

@@ -11,6 +11,10 @@ const RAILS_ROUTE_REFERENCES_METADATA: &str = "rails_route_references_v3";
 const RESOLUTION_PENDING_METADATA: &str = "resolution_pending";
 
 const RUBY_SINGLETON_KIND_METADATA: &str = "ruby_singleton_method_kind_v1";
+const CPP_EXTRACTION_METADATA: &str = "cpp_extraction_revision";
+// Re-extract C++ files for the names of functions defined outside their class
+// and for the argument counts of calls to overloads (#133).
+const CPP_EXTRACTION_REVISION: &str = "1";
 const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v3";
 /// Fingerprint of the Rust packages that the references were resolved with.
 const RUST_CRATES_METADATA: &str = "rust_crates";
@@ -1127,6 +1131,9 @@ impl TokenSave {
                 .set_metadata(RAILS_ROUTE_REFERENCES_METADATA, "1")
                 .await?;
         }
+        self.db
+            .set_metadata(CPP_EXTRACTION_METADATA, CPP_EXTRACTION_REVISION)
+            .await?;
         // A full index leaves no rows without call evidence, even for the
         // files it skipped.
         if self.registry.extractor_for_language("java").is_some() {
@@ -1336,7 +1343,7 @@ impl TokenSave {
             let mut fetch_span = crate::profile::span(ResolvePhase::RefFetch);
             let page = self
                 .db
-                .get_unresolved_refs_after(cursor, Self::RESOLVE_BATCH)
+                .get_raw_unresolved_refs_after(cursor, Self::RESOLVE_BATCH)
                 .await?;
             fetch_span.add_rows(page.len() as u64, 0);
             fetch_span.finish();
@@ -1386,7 +1393,7 @@ impl TokenSave {
                     .collect();
                 sites.sort_unstable();
                 sites.dedup();
-                let members = self.db.get_unresolved_refs_at_sites(&sites).await?;
+                let members = self.db.get_raw_unresolved_refs_at_sites(&sites).await?;
                 append_missing_site_refs(&mut refs, members);
             }
             if let Some(mut span) = filter_span.take() {
@@ -2105,7 +2112,24 @@ impl TokenSave {
                 .get_metadata(RAILS_ROUTE_REFERENCES_METADATA)
                 .await?
                 .is_none();
-        let backfill_java = self.registry.extractor_for_language("java").is_some()
+        // The automatic sync after a branch switch has a limit of files, which
+        // unchanged ones must not use up. The next full sync refreshes them.
+        let backfill_cpp = !branch_transition
+            && self
+                .db
+                .get_metadata(CPP_EXTRACTION_METADATA)
+                .await?
+                .as_deref()
+                != Some(CPP_EXTRACTION_REVISION);
+        let legacy_cpp = |path: &str| {
+            backfill_cpp
+                && db_map
+                    .get(path)
+                    .is_some_and(|record| record.kind == FileKind::Code)
+                && self.may_be_cpp(path)
+        };
+        let backfill_java = !branch_transition
+            && self.registry.extractor_for_language("java").is_some()
             && self
                 .db
                 .get_metadata(JAVA_CALL_EVIDENCE_METADATA)
@@ -2119,8 +2143,6 @@ impl TokenSave {
                     .get(path)
                     .is_some_and(|record| record.kind == FileKind::Code)
         };
-        // The automatic sync after a branch switch has a limit of files, which
-        // unchanged ones must not use up. The next full sync refreshes them.
         let backfill_c = !branch_transition
             && self
                 .db
@@ -2173,6 +2195,7 @@ impl TokenSave {
                 None => new_files.push(path.clone()),
                 Some(record) => {
                     if dispatch_changed
+                        || legacy_cpp(path)
                         || branch_transition
                         || legacy_java(path)
                         || legacy_c(path)
@@ -2247,6 +2270,7 @@ impl TokenSave {
             if let Some(new_hash) = hash_map.get(path) {
                 if let Some(record) = db_map.get(path) {
                     if !dispatch_changed
+                        && !legacy_cpp(path)
                         && record.content_hash == *new_hash
                         && !(detection_changed && detection_can_change(path))
                         && !legacy_java(path)
@@ -2626,6 +2650,11 @@ impl TokenSave {
                 .set_metadata(RAILS_ROUTE_REFERENCES_METADATA, "1")
                 .await?;
         }
+        if backfill_cpp {
+            self.db
+                .set_metadata(CPP_EXTRACTION_METADATA, CPP_EXTRACTION_REVISION)
+                .await?;
+        }
         // Likewise for the Java backfill: a skipped file keeps its old rows,
         // which resolve through the evidence-free path.
         if backfill_java {
@@ -2674,6 +2703,17 @@ impl TokenSave {
             skipped_extensions,
             partly_indexed,
         })
+    }
+
+    /// Whether the C++ extractor may read `path`: a C++, CUDA or Metal file, a
+    /// `.h` header, whose text decides its language, or a file that the
+    /// project manifest assigns to one of them.
+    fn may_be_cpp(&self, path: &str) -> bool {
+        let is_cpp = |language: &str| matches!(language, "C++" | "CUDA" | "Metal");
+        let extension = std::path::Path::new(path).extension();
+        extension.is_some_and(|extension| extension.eq_ignore_ascii_case("h"))
+            || crate::project_manifest::resolve_extractor(&self.registry, &self.project_root, path)
+                .is_some_and(|extractor| is_cpp(extractor.language_name()))
     }
 
     /// Revision of project-local extractor dispatch, scoped to this handle's database.

@@ -184,6 +184,20 @@ impl Database {
         after_id: i64,
         limit: usize,
     ) -> Result<Vec<(i64, UnresolvedRef)>> {
+        let mut page = self.get_raw_unresolved_refs_after(after_id, limit).await?;
+        for (_, reference) in &mut page {
+            remove_call_evidence(reference);
+        }
+        Ok(page)
+    }
+
+    /// [`Self::get_unresolved_refs_after`] with the call evidence that the
+    /// resolver reads from the names of C++ calls.
+    pub(crate) async fn get_raw_unresolved_refs_after(
+        &self,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, UnresolvedRef)>> {
         let mut rows = self
             .conn()
             .query(
@@ -279,6 +293,19 @@ impl Database {
         &self,
         sites: &[(String, u32)],
     ) -> Result<Vec<UnresolvedRef>> {
+        let mut references = self.get_raw_unresolved_refs_at_sites(sites).await?;
+        for reference in &mut references {
+            remove_call_evidence(reference);
+        }
+        Ok(references)
+    }
+
+    /// [`Self::get_unresolved_refs_at_sites`] with the call evidence that the
+    /// resolver reads from the names of C++ calls.
+    pub(crate) async fn get_raw_unresolved_refs_at_sites(
+        &self,
+        sites: &[(String, u32)],
+    ) -> Result<Vec<UnresolvedRef>> {
         let mut out = Vec::new();
         for (source, line) in sites {
             let mut rows = self
@@ -297,7 +324,7 @@ impl Database {
             out.extend(
                 collect_rows(
                     &mut rows,
-                    row_to_unresolved_ref,
+                    row_to_raw_unresolved_ref,
                     "get_unresolved_refs_at_sites",
                 )
                 .await?,
@@ -416,6 +443,7 @@ impl Database {
         for item in &mut out {
             let raw = &mut item.reference.reference_name;
             let spelling = crate::extraction::java_calls::spelling(raw);
+            let spelling = crate::extraction::cpp_overloads::spelling(spelling);
             if spelling.len() != raw.len() {
                 *raw = spelling.to_string();
             }
