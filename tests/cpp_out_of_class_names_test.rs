@@ -469,6 +469,7 @@ async fn a_function_of_a_member_struct_is_no_member_of_the_outer_class() {
         "struct Outer {
   struct Sink { void run(int a) {} int count; } sink;
   struct { void operator=(const void*) {} } any;
+  union { int whole; char bytes[4]; };
 };
 ",
     )])
@@ -482,6 +483,8 @@ async fn a_function_of_a_member_struct_is_no_member_of_the_outer_class() {
     assert!(members.contains("Outer::Sink::run"), "{members:?}");
     assert!(members.contains("Outer::Sink::count"), "{members:?}");
     assert!(members.contains("Outer::sink"), "{members:?}");
+    assert!(members.contains("Outer::any"), "{members:?}");
+    assert!(members.contains("Outer::whole"), "{members:?}");
     for ghost in ["Outer::run", "Outer::count", "Outer::operator="] {
         assert!(!members.contains(ghost), "{members:?}");
     }

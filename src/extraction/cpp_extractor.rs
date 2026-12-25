@@ -1446,7 +1446,17 @@ impl CppExtractor {
         }
 
         // It's a field
+        // The members of an unnamed type without a declarator belong to the
+        // outer class. This stores only the first one.
+        let is_unnamed_type = node
+            .child_by_field_name("type")
+            .is_some_and(|specifier| specifier.child_by_field_name("name").is_none());
         let name = Self::find_in_declarators(node, "field_identifier")
+            .or_else(|| {
+                is_unnamed_type
+                    .then(|| Self::find_descendant_by_kind(node, "field_identifier"))
+                    .flatten()
+            })
             .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
 
         if name == "<anonymous>" {
