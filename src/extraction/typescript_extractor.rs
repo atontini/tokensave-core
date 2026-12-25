@@ -468,10 +468,19 @@ impl TypeScriptExtractor {
     /// resolution and incremental sync.
     fn emit_export_node(state: &mut ExtractionState, node: TsNode<'_>) {
         let text = state.node_text(node);
+        Self::emit_export_node_with_signature(state, node, text);
+    }
+
+    /// Creates a `NodeKind::Export` node with an explicit bounded signature.
+    fn emit_export_node_with_signature(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        signature: String,
+    ) {
         let name = "export";
         let start_line = node.start_position().row as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Export, &text, start_line);
+        let id = generate_node_id(&state.file_path, &NodeKind::Export, &signature, start_line);
         let graph_node = Node {
             id: id.clone(),
             kind: NodeKind::Export,
@@ -483,7 +492,7 @@ impl TypeScriptExtractor {
             end_line: node.end_position().row as u32,
             start_column: node.start_position().column as u32,
             end_column: node.end_position().column as u32,
-            signature: Some(text),
+            signature: Some(signature),
             docstring: None,
             visibility: Visibility::Pub,
             is_async: false,
@@ -514,12 +523,28 @@ impl TypeScriptExtractor {
         }
     }
 
+    /// Bounded signature starting at the `export` keyword token up to the start
+    /// of `decl_node`'s body, skipping any leading decorators.
+    fn export_header(
+        state: &ExtractionState,
+        export_node: TsNode<'_>,
+        decl_node: TsNode<'_>,
+    ) -> String {
+        let start_node = find_child_by_kind(export_node, "export").unwrap_or(export_node);
+        Self::signature_from(state, decl_node, start_node)
+    }
+
     /// Visit an `export_statement`. Sets `in_export` flag and recurses into the
     /// inner declaration.
     fn visit_export_statement(state: &mut ExtractionState, node: TsNode<'_>) {
         let prev_in_export = state.in_export;
         state.in_export = true;
         let mut emitted_export = false;
+        let is_default = Self::has_child_kind(node, "default");
+        let mut default_class: Option<TsNode<'_>> = None;
+        let mut default_func: Option<TsNode<'_>> = None;
+        let mut default_ident: Option<TsNode<'_>> = None;
+        let mut has_other_default_value = false;
 
         // Recurse into children to find the actual declaration.
         let mut cursor = node.walk();
@@ -527,18 +552,37 @@ impl TypeScriptExtractor {
             loop {
                 let child = cursor.node();
                 match child.kind() {
-                    "function_declaration" => Self::visit_function(state, child),
+                    "function_declaration" => {
+                        Self::visit_function(state, child);
+                        default_func = Some(child);
+                    }
+                    "generator_function_declaration" | "function_expression" | "function" => {
+                        default_func = Some(child);
+                    }
                     // See `visit_node`: `export abstract class` reaches here
                     // as `abstract_class_declaration` (#413).
                     "class_declaration" | "abstract_class_declaration" => {
                         Self::visit_class(state, child);
+                        default_class = Some(child);
                     }
                     // `export default class extends Base {}` has no name and is
                     // an expression.
-                    "class" if state.js_scope.is_some() => Self::visit_class(state, child),
-                    "interface_declaration" => Self::visit_interface(state, child, None),
-                    "enum_declaration" => Self::visit_enum(state, child),
-                    "type_alias_declaration" => Self::visit_type_alias(state, child),
+                    "class" if state.js_scope.is_some() => {
+                        Self::visit_class(state, child);
+                        default_class = Some(child);
+                    }
+                    "interface_declaration" => {
+                        Self::visit_interface(state, child, None);
+                        has_other_default_value = true;
+                    }
+                    "enum_declaration" => {
+                        Self::visit_enum(state, child);
+                        has_other_default_value = true;
+                    }
+                    "type_alias_declaration" => {
+                        Self::visit_type_alias(state, child);
+                        has_other_default_value = true;
+                    }
                     "lexical_declaration" => {
                         let is_const = Self::has_child_kind(child, "const");
                         Self::visit_lexical_declaration(state, child);
@@ -569,12 +613,33 @@ impl TypeScriptExtractor {
                         Self::emit_export_node(state, node);
                         emitted_export = true;
                     }
+                    "identifier" => default_ident = Some(child),
+                    kind if child.is_named() && !matches!(kind, "comment" | "decorator") => {
+                        has_other_default_value = true;
+                    }
                     _ => {}
                 }
                 if !cursor.goto_next_sibling() {
                     break;
                 }
             }
+        }
+
+        // Record `export default ...` targets with bounded signatures so class
+        // defaults bind to the exact class node (including anonymous classes)
+        // and non-class defaults shadow any single-class fallback (#135).
+        if !emitted_export && is_default {
+            let signature = if let Some(cls) = default_class {
+                Self::export_header(state, node, cls)
+            } else if let Some(func) = default_func {
+                Self::export_header(state, node, func)
+            } else if let Some(ident) = default_ident.filter(|_| !has_other_default_value) {
+                format!("export default {}", state.node_text(ident))
+            } else {
+                "export default".to_string()
+            };
+            Self::emit_export_node_with_signature(state, node, signature);
+            emitted_export = true;
         }
 
         // Handle `export * from './base.js'` and `export * as ns from './base.js'`,

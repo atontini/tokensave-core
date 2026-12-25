@@ -84,10 +84,39 @@ struct ModuleBinding {
     export: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SourceSpan {
+    start_line: u32,
+    start_column: u32,
+    end_line: u32,
+    end_column: u32,
+}
+
+impl SourceSpan {
+    fn from_node(node: &Node) -> Self {
+        Self {
+            start_line: node.start_line,
+            start_column: node.start_column,
+            end_line: node.end_line,
+            end_column: node.end_column,
+        }
+    }
+
+    fn contains(self, inner: &Node) -> bool {
+        (self.start_line, self.start_column) <= (inner.start_line, inner.start_column)
+            && (inner.end_line, inner.end_column) <= (self.end_line, self.end_column)
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ExportSource {
     FromModule(ModuleBinding),
     Local(String),
+    /// Explicit `export default class ...` spanning `SourceSpan`, matched
+    /// against top-level classes in the same file once all nodes are loaded.
+    DefaultClass(SourceSpan),
+    /// Explicit `export default <non-class>` that shadows any fallback.
+    NonClass,
 }
 
 #[derive(Default)]
@@ -103,6 +132,8 @@ struct FileExports<'a> {
     /// Classes assigned directly to `module.exports = class`.
     cjs_default_exports: Vec<&'a Node>,
     imports: HashMap<String, ModuleBinding>,
+    /// Namespace imports (`import * as ns from './mod.js'`) mapped to specifier.
+    namespace_imports: HashMap<String, String>,
     named: HashMap<String, ExportSource>,
     wildcards: Vec<String>,
     default_export: Option<ExportSource>,
@@ -210,7 +241,7 @@ impl<'a> JsClasses<'a> {
                 let stripped = strip_js_comments(sig);
                 let trimmed = stripped.trim();
                 if starts_with_keyword(trimmed, "export") {
-                    parse_export_statement(trimmed, entry);
+                    parse_export_statement(trimmed, SourceSpan::from_node(node), entry);
                 } else {
                     parse_commonjs_export(trimmed, entry);
                 }
@@ -234,7 +265,7 @@ fn is_importable_class(node: &Node) -> bool {
 }
 
 fn is_js_ident_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
 }
 
 fn is_js_ident(s: &str) -> bool {
@@ -242,7 +273,7 @@ fn is_js_ident(s: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    (first.is_ascii_alphabetic() || first == '_' || first == '$') && chars.all(is_js_ident_char)
+    (first.is_alphabetic() || first == '_' || first == '$') && chars.all(is_js_ident_char)
 }
 
 fn starts_with_keyword(s: &str, keyword: &str) -> bool {
@@ -250,7 +281,7 @@ fn starts_with_keyword(s: &str, keyword: &str) -> bool {
     let Some(rest) = s.strip_prefix(keyword) else {
         return false;
     };
-    rest.chars().next().is_some_and(|ch| !is_js_ident_char(ch))
+    rest.chars().next().is_none_or(|ch| !is_js_ident_char(ch))
 }
 
 fn is_commonjs_target(target: &str) -> bool {
@@ -340,9 +371,14 @@ fn assignment_targets(class: &Node) -> Vec<String> {
         .collect()
 }
 
-/// Finds the byte offset of the first standalone `class` keyword outside
-/// string literals, identifiers, and property accesses (`.class`).
-fn find_class_keyword(signature: &str) -> Option<usize> {
+/// Finds the byte offset of the first standalone `keyword` outside string
+/// literals, identifiers, and (when `forbid_dot_prefix` is set) property
+/// accesses (`.keyword`).
+fn find_keyword_outside_strings(
+    signature: &str,
+    keyword: &str,
+    forbid_dot_prefix: bool,
+) -> Option<usize> {
     let bytes = signature.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -366,10 +402,11 @@ fn find_class_keyword(signature: &str) -> Option<usize> {
             }
             continue;
         }
-        if signature[i..].starts_with("class") {
+        if signature[i..].starts_with(keyword) {
             let prev = signature[..i].chars().next_back();
-            let next = signature[i + 5..].chars().next();
-            let valid_prev = prev.is_none_or(|ch| !is_js_ident_char(ch) && ch != '.');
+            let next = signature[i + keyword.len()..].chars().next();
+            let valid_prev =
+                prev.is_none_or(|ch| !is_js_ident_char(ch) && (!forbid_dot_prefix || ch != '.'));
             let valid_next = next.is_none_or(|ch| !is_js_ident_char(ch));
             if valid_prev && valid_next {
                 return Some(i);
@@ -379,6 +416,101 @@ fn find_class_keyword(signature: &str) -> Option<usize> {
         i += ch.len_utf8();
     }
     None
+}
+
+/// Finds the byte offset of the first standalone `class` keyword outside
+/// string literals, identifiers, and property accesses (`.class`).
+fn find_class_keyword(signature: &str) -> Option<usize> {
+    find_keyword_outside_strings(signature, "class", true)
+}
+
+/// Strips matched outer parentheses `(...)` when the opening `(` pairs with
+/// the final `)`.
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        let Some(rest) = trimmed.strip_prefix('(') else {
+            return trimmed;
+        };
+        let bytes = rest.as_bytes();
+        let mut depth = 1_usize;
+        let mut quote: Option<u8> = None;
+        let mut close_idx = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' || b == b'"' || b == b'`' {
+                quote = Some(b);
+            } else if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(i);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if close_idx == Some(bytes.len().saturating_sub(1)) {
+            s = &rest[..rest.len() - 1];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// Strips trailing TypeScript generic type arguments (`<T, U<V>>`) from a base
+/// class expression.
+fn strip_trailing_generics(s: &str) -> &str {
+    let trimmed = s.trim();
+    if !trimmed.ends_with('>') {
+        return trimmed;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0_usize;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'>' => depth += 1,
+            b'<' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return trimmed[..i].trim_end();
+                }
+            }
+            _ => {}
+        }
+    }
+    trimmed
+}
+
+/// Extracts the base-class expression from a JS/TS class header signature.
+fn parse_js_extends_expr(raw: &str) -> Option<String> {
+    let cleaned = strip_js_comments(raw);
+    let class_pos = find_class_keyword(&cleaned)?;
+    let after_class = &cleaned[class_pos + "class".len()..];
+    let extends_pos = find_keyword_outside_strings(after_class, "extends", true)?;
+    let mut expr = after_class[extends_pos + "extends".len()..].trim();
+    if let Some(impl_pos) = find_keyword_outside_strings(expr, "implements", true) {
+        expr = expr[..impl_pos].trim();
+    }
+    expr = strip_outer_parens(expr);
+    expr = strip_trailing_generics(expr);
+    expr = strip_outer_parens(expr);
+    (!expr.is_empty()).then(|| expr.to_string())
 }
 
 /// Splits `s` at the first top-level `delimiter` character (depth 0, outside
@@ -756,7 +888,15 @@ fn parse_import_statement(sig: &str, file: &mut FileExports<'_>) {
                 }
             }
         }
-    } else if !clause.starts_with('*') && is_js_ident(clause) {
+    } else if let Some(after_star) = clause.strip_prefix('*') {
+        let after_star = after_star.trim_start();
+        if starts_with_keyword(after_star, "as") {
+            let alias = after_star.strip_prefix("as").unwrap_or_default().trim();
+            if is_js_ident(alias) {
+                file.namespace_imports.insert(alias.to_string(), specifier);
+            }
+        }
+    } else if is_js_ident(clause) {
         file.imports.insert(
             clause.to_string(),
             ModuleBinding {
@@ -767,12 +907,34 @@ fn parse_import_statement(sig: &str, file: &mut FileExports<'_>) {
     }
 }
 
-fn parse_export_statement(trimmed: &str, file: &mut FileExports<'_>) {
+fn parse_export_statement(trimmed: &str, span: SourceSpan, file: &mut FileExports<'_>) {
     let Some(rest) = trimmed.trim_end_matches(';').trim().strip_prefix("export") else {
         return;
     };
     let rest = rest.trim_start();
     if starts_with_keyword(rest, "type") {
+        return;
+    }
+    if starts_with_keyword(rest, "default") {
+        let after_default = rest
+            .strip_prefix("default")
+            .unwrap_or_default()
+            .trim_start();
+        let after_abstract = if starts_with_keyword(after_default, "abstract") {
+            after_default
+                .strip_prefix("abstract")
+                .unwrap_or_default()
+                .trim_start()
+        } else {
+            after_default
+        };
+        if starts_with_keyword(after_abstract, "class") {
+            file.default_export = Some(ExportSource::DefaultClass(span));
+        } else if is_js_ident(after_default) {
+            file.default_export = Some(ExportSource::Local(after_default.to_string()));
+        } else {
+            file.default_export = Some(ExportSource::NonClass);
+        }
         return;
     }
     if let Some(after_star) = rest.strip_prefix('*') {
@@ -1048,8 +1210,9 @@ impl<'a> ReferenceResolver<'a> {
     }
 
     /// Resolves `this.<method>()` (or legacy `<anonymous>::<method>`) inside a
-    /// JS/TS anonymous class expression strictly to a member of that exact
-    /// enclosing `Class` node.
+    /// JS/TS anonymous class expression to a member of that exact enclosing
+    /// `Class` node, or to an inherited member along its resolved JS base-class
+    /// chain. Never falls back to sibling anonymous classes or unrelated files.
     pub(super) fn resolve_js_anonymous_this_call(
         &self,
         uref: &UnresolvedRef,
@@ -1057,20 +1220,125 @@ impl<'a> ReferenceResolver<'a> {
     ) -> Option<ResolvedRef> {
         let caller = self.node_id_cache.get(uref.from_node_id.as_str())?;
         let parent_id = caller.parent_id.as_deref()?;
-        let parent = self.node_id_cache.get(parent_id)?;
+        let parent = *self.node_id_cache.get(parent_id)?;
         if parent.kind != NodeKind::Class || parent.name != "<anonymous>" {
             return None;
         }
         let candidates = self.name_cache.get(method)?;
-        let target = candidates.iter().copied().find(|node| {
+        if let Some(target) = candidates.iter().copied().find(|node| {
             node.parent_id.as_deref() == Some(parent_id) && self.is_candidate(uref, node)
-        })?;
-        Some(ResolvedRef {
-            original: uref.clone(),
-            target_node_id: target.id.clone(),
-            confidence: 0.95,
-            resolved_by: ResolvedBy::QualifiedMatch.as_str().to_string(),
-        })
+        }) {
+            return Some(ResolvedRef {
+                original: uref.clone(),
+                target_node_id: target.id.clone(),
+                confidence: 0.95,
+                resolved_by: ResolvedBy::QualifiedMatch.as_str().to_string(),
+            });
+        }
+        let mut visited: HashSet<&'a str> = HashSet::new();
+        visited.insert(parent.id.as_str());
+        let mut current = parent;
+        for _ in 0..MAX_REEXPORT_DEPTH {
+            let Some(base) = self.resolve_js_base_class(current) else {
+                break;
+            };
+            if !visited.insert(base.id.as_str()) {
+                break;
+            }
+            if let Some(target) = candidates.iter().copied().find(|node| {
+                node.parent_id.as_deref() == Some(base.id.as_str()) && self.is_candidate(uref, node)
+            }) {
+                let (confidence, resolved_by) = if base.file_path == uref.file_path {
+                    (0.95, ResolvedBy::QualifiedMatch)
+                } else {
+                    (0.9, ResolvedBy::RelativeImport)
+                };
+                return Some(ResolvedRef {
+                    original: uref.clone(),
+                    target_node_id: target.id.clone(),
+                    confidence,
+                    resolved_by: resolved_by.as_str().to_string(),
+                });
+            }
+            current = base;
+        }
+        None
+    }
+
+    /// Resolves the direct JS/TS base class named in `cls`'s `extends` clause
+    /// through `cls`'s own file imports or top-level class declarations.
+    fn resolve_js_base_class(&self, cls: &'a Node) -> Option<&'a Node> {
+        if !is_js_family_importer(&cls.file_path) {
+            return None;
+        }
+        let sig = cls.signature.as_deref()?;
+        let expr = parse_js_extends_expr(sig)?;
+        let info = self.js_classes.by_file.get(cls.file_path.as_str())?;
+        let mut reexport_visited = Vec::new();
+        if let Some(binding) = parse_require_expr(&expr) {
+            return self.follow_module_binding(
+                cls.file_path.as_str(),
+                &binding,
+                binding.export.as_deref().unwrap_or(""),
+                0,
+                &mut reexport_visited,
+            );
+        }
+        if is_js_ident(&expr) {
+            if let Some(binding) = info.imports.get(expr.as_str()) {
+                return self.follow_module_binding(
+                    cls.file_path.as_str(),
+                    binding,
+                    expr.as_str(),
+                    0,
+                    &mut reexport_visited,
+                );
+            }
+            return only_node(info.classes_by_name.get(expr.as_str()));
+        }
+        if let Some((obj, prop)) = expr.split_once('.') {
+            let obj = obj.trim();
+            let prop = prop.trim();
+            if is_js_ident(obj) && is_js_ident(prop) {
+                if let Some(specifier) = info.namespace_imports.get(obj) {
+                    let binding = ModuleBinding {
+                        specifier: specifier.clone(),
+                        export: Some(prop.to_string()),
+                    };
+                    return self.follow_module_binding(
+                        cls.file_path.as_str(),
+                        &binding,
+                        prop,
+                        0,
+                        &mut reexport_visited,
+                    );
+                }
+                if let Some(binding) = info.imports.get(obj) {
+                    if binding.export.is_none() {
+                        let member = ModuleBinding {
+                            specifier: binding.specifier.clone(),
+                            export: Some(prop.to_string()),
+                        };
+                        return self.follow_module_binding(
+                            cls.file_path.as_str(),
+                            &member,
+                            prop,
+                            0,
+                            &mut reexport_visited,
+                        );
+                    }
+                }
+                let full_target = format!("{obj}.{prop}");
+                if let Some(nodes) = info.member_targets.get(prop) {
+                    let mut matching = nodes
+                        .iter()
+                        .copied()
+                        .filter(|node| assignment_targets(node).contains(&full_target));
+                    return matching.next().filter(|_| matching.next().is_none());
+                }
+            }
+        }
+        None
     }
 
     /// Returns all JavaScript-family barrel files that transitively re-export
@@ -1111,6 +1379,7 @@ impl<'a> ReferenceResolver<'a> {
                     };
                     binding.specifier.as_str()
                 }
+                ExportSource::DefaultClass(_) | ExportSource::NonClass => return,
             };
             if is_relative_specifier(specifier) {
                 for candidate in relative_module_candidates(barrel, specifier) {
@@ -1330,6 +1599,15 @@ impl<'a> ReferenceResolver<'a> {
                 let binding = info.imports.get(local)?;
                 self.follow_module_binding(file, binding, local, depth, visited)
             }
+            ExportSource::DefaultClass(span) => {
+                let mut matches = info
+                    .classes
+                    .iter()
+                    .copied()
+                    .filter(|cls| span.contains(cls));
+                matches.next().filter(|_| matches.next().is_none())
+            }
+            ExportSource::NonClass => None,
         }
     }
 

@@ -119,11 +119,11 @@ async fn every_way_to_import_a_base_class_is_followed() {
             "a/common.cjs:B > lib/base.cjs:Second",
             "a/common.cjs:C > lib/base.cjs:Base",
             "a/common.cjs:D > lib/base.cjs:Second",
+            "a/esm.jsx:A > lib/esm.js:Base",
             "a/esm.jsx:B > lib/esm.js:Second",
             "a/esm.jsx:C > lib/esm.js:Second",
             "a/esm.jsx:D > only.js:<anonymous>",
         ],
-        "`Renamed` may be either class of lib/esm.js, so A has no link"
     );
 }
 
@@ -843,4 +843,291 @@ async fn large_js_file_with_many_class_expressions_resolves_cleanly() {
 
     let project = Project::new(&[("big.js", &big), ("use_big.js", &use_big)]).await;
     assert_eq!(project.links().await.len(), 1_200);
+}
+
+#[tokio::test]
+async fn sync_retains_compact_multiline_and_commented_imports_and_exports() {
+    let project = Project::new(&[
+        ("base.js", "export class Base {}\n"),
+        (
+            "barrel_compact.js",
+            "import{Base}from'./base.js';\nexport{Base};\n",
+        ),
+        (
+            "barrel_multiline.js",
+            "import\n{ Base } from './base.js';\nexport { Base };\n",
+        ),
+        (
+            "barrel_comment.js",
+            "import/*c*/{ Base } from './base.js';\nexport/*c*/{ Base };\n",
+        ),
+        (
+            "barrel_star.js",
+            "export*from'./base.js';\n",
+        ),
+        (
+            "barrel_compact_reexp.js",
+            "export{Base}from'./base.js';\n",
+        ),
+        (
+            "barrel_ns.js",
+            "import*as ns from'./base.js';\nexport class NsSub extends ns.Base {}\n",
+        ),
+        (
+            "barrel_default.js",
+            "class Helper {}\nexport default /* c */\nclass DefaultFromMultiline {}\n",
+        ),
+        (
+            "use.js",
+            "import{Base as ABase}from'./barrel_compact.js';\nimport\n{ Base as BBase } from './barrel_multiline.js';\nimport/*c*/{ Base as CBase } from './barrel_comment.js';\nimport { Base as SBase } from './barrel_star.js';\nimport { Base as RBase } from './barrel_compact_reexp.js';\nimport D from './barrel_default.js';\nclass A extends ABase {}\nclass B extends BBase {}\nclass C extends CBase {}\nclass S extends SBase {}\nclass R extends RBase {}\nclass Def extends D {}\n",
+        ),
+    ])
+    .await;
+
+    let expected = [
+        "barrel_ns.js:NsSub > base.js:Base",
+        "use.js:A > base.js:Base",
+        "use.js:B > base.js:Base",
+        "use.js:C > base.js:Base",
+        "use.js:Def > barrel_default.js:DefaultFromMultiline",
+        "use.js:R > base.js:Base",
+        "use.js:S > base.js:Base",
+    ];
+    assert_eq!(project.links().await, expected);
+
+    for file in [
+        "base.js",
+        "barrel_compact.js",
+        "barrel_multiline.js",
+        "barrel_comment.js",
+        "barrel_star.js",
+        "barrel_compact_reexp.js",
+        "barrel_default.js",
+    ] {
+        let source = fs::read_to_string(project.root().join(file)).expect("read");
+        let changed = format!("// changed\n{source}");
+        assert_eq!(
+            project.change(&[(file, Some(&changed))]).await,
+            expected,
+            "after sync of {file}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_exports_bind_exact_class_and_block_non_class_fallback() {
+    let project = Project::new(&[
+        ("named_src.js", "export class ExportedSrc {}\n"),
+        (
+            "mod_def.js",
+            "class Helper {}\nexport default class RealDefault {}\n",
+        ),
+        (
+            "mod_anon.js",
+            "class Helper {}\nexport default class {}\n",
+        ),
+        (
+            "mod_two_anon.js",
+            "const A = class {}; export default class {}\n",
+        ),
+        (
+            "mod_ident.js",
+            "class Helper {}\nclass MyClass {}\nexport default MyClass;\n",
+        ),
+        (
+            "mod_reexp_ident.js",
+            "import { ExportedSrc } from './named_src.js';\nclass Helper {}\nexport default ExportedSrc;\n",
+        ),
+        (
+            "mod_fn.js",
+            "export class Helper {}\nexport default function notAClass() {}\n",
+        ),
+        (
+            "mod_fn_same.js",
+            "export class Helper {}\nexport default function Helper() {}\n",
+        ),
+        ("mod_num.js", "export class Helper {}\nexport default 42;\n"),
+        (
+            "mod_obj.js",
+            "export class Helper {}\nexport default { Helper };\n",
+        ),
+        (
+            "mod_nonclass_ident.js",
+            "export class Helper {}\nconst notAClass = 42;\nexport default notAClass;\n",
+        ),
+        (
+            "use.js",
+            "import D from './mod_def.js';\nimport Anon from './mod_anon.js';\nimport TwoAnon from './mod_two_anon.js';\nimport Id from './mod_ident.js';\nimport Reexp from './mod_reexp_ident.js';\nimport Fn from './mod_fn.js';\nimport Helper from './mod_fn_same.js';\nimport Num from './mod_num.js';\nimport Obj from './mod_obj.js';\nimport NcId from './mod_nonclass_ident.js';\nclass SubD extends D {}\nclass SubAnon extends Anon {}\nclass SubTwoAnon extends TwoAnon {}\nclass SubId extends Id {}\nclass SubReexp extends Reexp {}\nclass SubFn extends Fn {}\nclass SubFnSame extends Helper {}\nclass SubNum extends Num {}\nclass SubObj extends Obj {}\nclass SubNcId extends NcId {}\n",
+        ),
+    ])
+    .await;
+
+    let expected = [
+        "use.js:SubAnon > mod_anon.js:<anonymous>",
+        "use.js:SubD > mod_def.js:RealDefault",
+        "use.js:SubId > mod_ident.js:MyClass",
+        "use.js:SubReexp > named_src.js:ExportedSrc",
+        "use.js:SubTwoAnon > mod_two_anon.js:<anonymous>",
+    ];
+    assert_eq!(project.links().await, expected);
+
+    // Ensure `SubTwoAnon` targets the exported anonymous class, not `const A = class {}`.
+    let nodes = project.graph.get_all_nodes().await.expect("nodes");
+    let edges = project.graph.get_all_edges().await.expect("edges");
+    let sub_two = nodes
+        .iter()
+        .find(|n| n.file_path == "use.js" && n.name == "SubTwoAnon")
+        .expect("SubTwoAnon");
+    let target_edge = edges
+        .iter()
+        .find(|e| e.kind == EdgeKind::Extends && e.source == sub_two.id)
+        .expect("SubTwoAnon extends edge");
+    let target_node = nodes
+        .iter()
+        .find(|n| n.id == target_edge.target)
+        .expect("target node");
+    assert_eq!(target_node.file_path, "mod_two_anon.js");
+    assert_eq!(target_node.name, "<anonymous>");
+
+    for file in [
+        "mod_def.js",
+        "mod_anon.js",
+        "mod_two_anon.js",
+        "mod_ident.js",
+        "mod_reexp_ident.js",
+        "mod_fn.js",
+        "mod_num.js",
+        "mod_obj.js",
+        "mod_nonclass_ident.js",
+    ] {
+        let source = fs::read_to_string(project.root().join(file)).expect("read");
+        let changed = format!("// changed\n{source}");
+        assert_eq!(
+            project.change(&[(file, Some(&changed))]).await,
+            expected,
+            "after sync of {file}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn anonymous_subclass_resolves_inherited_this_calls_without_cross_pollution() {
+    let project = Project::new(&[
+        ("base.js", "export class Base { baseMethod() {} }\n"),
+        (
+            "mid.js",
+            "import { Base } from './base.js';\nexport class Mid extends Base { midMethod() {} }\n",
+        ),
+        (
+            "sub.js",
+            "import { Base } from './base.js';\nexport default class extends Base { run() { this.baseMethod(); this.missing(); } }\n",
+        ),
+        (
+            "sub_mid.js",
+            "import { Mid } from './mid.js';\nexport default class extends Mid { run() { this.baseMethod(); this.midMethod(); } }\n",
+        ),
+        (
+            "sub_override.js",
+            "import { Base } from './base.js';\nexport default class extends Base { run() { this.baseMethod(); } baseMethod() {} }\n",
+        ),
+        (
+            "sub_ns.js",
+            "import*as ns from'./base.js';\nexport default class extends ns.Base { run() { this.baseMethod(); } }\n",
+        ),
+        (
+            "cycle_a.js",
+            "import { B } from './cycle_b.js';\nexport class A extends B {}\n",
+        ),
+        (
+            "cycle_b.js",
+            "import { A } from './cycle_a.js';\nexport class B extends A {}\n",
+        ),
+        (
+            "sub_cycle.js",
+            "import { A } from './cycle_a.js';\nexport default class extends A { run() { this.missing(); } }\n",
+        ),
+        (
+            "unrelated.js",
+            "module.exports = class { missing() {} };\n",
+        ),
+    ])
+    .await;
+
+    let call_edges = |nodes: &[tokensave_core::types::Node],
+                      edges: &[tokensave_core::types::Edge]| {
+        let label = |id: &str| {
+            let n = nodes.iter().find(|n| n.id == id).expect("node");
+            format!("{}:{}", n.file_path, n.name)
+        };
+        let mut calls: Vec<_> = edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| format!("{} -> {}", label(&e.source), label(&e.target)))
+            .collect();
+        calls.sort();
+        calls
+    };
+
+    let expected_calls = [
+        "sub.js:run -> base.js:baseMethod",
+        "sub_mid.js:run -> base.js:baseMethod",
+        "sub_mid.js:run -> mid.js:midMethod",
+        "sub_ns.js:run -> base.js:baseMethod",
+        "sub_override.js:run -> sub_override.js:baseMethod",
+    ];
+    let nodes = project.graph.get_all_nodes().await.expect("nodes");
+    let edges = project.graph.get_all_edges().await.expect("edges");
+    assert_eq!(call_edges(&nodes, &edges), expected_calls);
+
+    for file in ["base.js", "mid.js", "sub.js", "sub_ns.js", "sub_cycle.js"] {
+        let source = fs::read_to_string(project.root().join(file)).expect("read");
+        let changed = format!("// changed\n{source}");
+        write(project.root(), file, &changed);
+        project.graph.sync().await.expect("sync");
+        let nodes = project.graph.get_all_nodes().await.expect("nodes");
+        let edges = project.graph.get_all_edges().await.expect("edges");
+        assert_eq!(
+            call_edges(&nodes, &edges),
+            expected_calls,
+            "after sync of {file}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_ascii_js_identifiers_resolve_in_cjs_and_esm() {
+    let project = Project::new(&[
+        ("utf8.js", "exports.café = class Café {};\n"),
+        (
+            "utf8_esm.js",
+            "const café = class Café {};\nexport { café };\n",
+        ),
+        (
+            "utf8_def.js",
+            "class Helper {}\nconst Café = class CaféCls {};\nexport default Café;\n",
+        ),
+        (
+            "use_utf8.js",
+            "const café = require('./utf8.js').café;\nconst { café: localCafé } = require('./utf8.js');\nimport { café as esmCafé } from './utf8_esm.js';\nimport DefCafé from './utf8_def.js';\nclass A extends café {}\nclass B extends localCafé {}\nclass C extends esmCafé {}\nclass D extends DefCafé {}\n",
+        ),
+    ])
+    .await;
+
+    let expected = [
+        "use_utf8.js:A > utf8.js:Café",
+        "use_utf8.js:B > utf8.js:Café",
+        "use_utf8.js:C > utf8_esm.js:café",
+        "use_utf8.js:D > utf8_def.js:Café",
+    ];
+    assert_eq!(project.links().await, expected);
+
+    for file in ["utf8.js", "utf8_esm.js", "utf8_def.js"] {
+        let source = fs::read_to_string(project.root().join(file)).expect("read");
+        let changed = format!("// changed\n{source}");
+        assert_eq!(
+            project.change(&[(file, Some(&changed))]).await,
+            expected,
+            "after sync of {file}"
+        );
+    }
 }
