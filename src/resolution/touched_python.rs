@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use super::resolver::{module_path, renaming_statement};
+use super::resolver::{imports, module_path, Import};
 use crate::extraction::python_imports::{ImportEvidence, ImportStatement, ImportedName};
 use crate::types::{Node, NodeKind};
 
@@ -78,16 +78,18 @@ impl TouchedPython {
     /// Follows the touched `names` through the imports in `nodes`.
     pub(super) fn follow(&mut self, nodes: &[Node], names: &HashSet<String>) {
         let mut renames: HashSet<(&str, &str)> = HashSet::new();
-        for node in nodes {
-            match node.kind {
-                NodeKind::File if self.modules_changed => self.add_module(&node.file_path),
-                NodeKind::Use if module_path(&node.file_path).is_some() => {
-                    let statement = renaming_statement(node);
-                    for name in statement.into_iter().flat_map(|parsed| parsed.names) {
-                        renames.extend(name.alias.map(|alias| (name.path, alias)));
-                    }
-                }
-                _ => {}
+        if self.modules_changed {
+            for node in nodes.iter().filter(|node| node.kind == NodeKind::File) {
+                self.add_module(&node.file_path);
+            }
+        }
+        let uses = nodes
+            .iter()
+            .filter(|node| node.kind == NodeKind::Use && module_path(&node.file_path).is_some());
+        for import in imports(uses) {
+            if let Import::Statement(statement) = import {
+                let names = statement.names.iter();
+                renames.extend(names.filter_map(|name| Some((name.path, name.alias?))));
             }
         }
         loop {

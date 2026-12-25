@@ -9,7 +9,7 @@ mod js_classes;
 mod python_imports;
 mod rust_modules;
 
-pub(super) use python_imports::{module_path, renaming_statement};
+pub(super) use python_imports::{imports, module_path, Import};
 pub(super) use rust_modules::{import_aliases, path_type};
 
 use super::constants::{
