@@ -6,7 +6,7 @@ use std::path::Path;
 
 use tempfile::TempDir;
 use tokensave_core::tokensave::TokenSave;
-use tokensave_core::types::EdgeKind;
+use tokensave_core::types::{EdgeKind, UnresolvedRef};
 
 const BASE: &str = r#"
 class Serializer:
@@ -706,4 +706,175 @@ async fn renaming_a_declaration_leaves_its_aliases_alone() {
         .map(|site| (site.line, site.confidence.as_str()))
         .collect();
     assert_eq!(lines, [(1, "exact"), (7, "exact")]);
+}
+
+#[tokio::test]
+async fn public_queries_return_the_source_spelling() {
+    let use_file = "from pkg.base import register as reg\n\n\ndef calls():\n    reg(1)\n";
+    let project = Project::new(&[("use.py", use_file)]).await;
+    let db = project.graph.db();
+    let is_call = |reference: &UnresolvedRef| {
+        reference.file_path == "use.py" && reference.reference_kind == EdgeKind::Calls
+    };
+    let mut all = db.get_unresolved_refs().await.expect("all");
+    all.retain(is_call);
+    let [call] = all.as_slice() else {
+        panic!("one call: {all:?}");
+    };
+    let page = db.get_unresolved_refs_after(0, 100).await.expect("page");
+    let page = page.into_iter().map(|(_, reference)| reference);
+    let sources = [call.from_node_id.clone()];
+    let by_source = db.get_unresolved_refs_for_sources(&sources).await;
+    let sites = [(call.from_node_id.clone(), call.line)];
+    let by_site = db.get_unresolved_refs_at_sites(&sites).await;
+    let names: Vec<String> = page
+        .chain(by_source.expect("by source"))
+        .chain(by_site.expect("by site"))
+        .filter(is_call)
+        .chain([call.clone()])
+        .map(|reference| reference.reference_name)
+        .collect();
+    assert_eq!(names, ["reg"; 4]);
+}
+
+#[tokio::test]
+async fn large_aliased_reexport_matches_between_index_and_sync() {
+    use std::fmt::Write as _;
+
+    const NAMES: usize = 600;
+    let mut declarations = String::new();
+    let mut reexports = String::new();
+    let mut calls = "import reexport as r\n\ndef run():\n".to_string();
+    for i in 0..NAMES {
+        writeln!(declarations, "def n{i}():\n    pass\n").expect("write decl");
+        write!(reexports, "n{i} as n{i}, ").expect("write reexport");
+        writeln!(calls, "    r.n{i}()").expect("write call");
+    }
+    let init = format!("from .impl import ({reexports})\nfrom .extra import *\n");
+    let project = Project::new(&[
+        ("reexport/__init__.py", &init),
+        ("reexport/impl.py", &declarations),
+        ("reexport/extra.py", "def extra_fn():\n    pass\n"),
+        ("use.py", &format!("{calls}    r.extra_fn()\n")),
+    ])
+    .await;
+    let uses = project.uses("use.py").await;
+    assert_eq!(uses.len(), NAMES + 1);
+    assert!(uses.contains(&"run calls reexport/impl.py::n0".to_string()));
+    assert!(uses.contains(&"run calls reexport/impl.py::n599".to_string()));
+    assert!(uses.contains(&"run calls reexport/extra.py::extra_fn".to_string()));
+
+    // Rename one target declaration, change one alias, and add a new star export.
+    let updated_declarations = format!("{declarations}\ndef replacement():\n    pass\n");
+    let updated_init = init.replace("n7 as n7", "replacement as n7");
+    project
+        .sync(&[
+            ("reexport/impl.py", &updated_declarations),
+            ("reexport/__init__.py", &updated_init),
+            (
+                "reexport/extra.py",
+                "def extra_fn():\n    pass\n\ndef added():\n    pass\n",
+            ),
+        ])
+        .await;
+    let uses = project.uses("use.py").await;
+    assert!(uses.contains(&"run calls reexport/impl.py::replacement".to_string()));
+    assert!(!uses.contains(&"run calls reexport/impl.py::n7".to_string()));
+}
+
+#[tokio::test]
+async fn semicolon_cycles_conditionals_and_local_imports_sync_identically() {
+    let project = Project::new(&[
+        ("cycle/__init__.py", ""),
+        (
+            "cycle/a.py",
+            "from .b import y as x\nfrom .b import *\nfrom .real import ok as ok\n",
+        ),
+        ("cycle/b.py", "from .a import x as y\nfrom .a import *\n"),
+        (
+            "cycle/real.py",
+            "def ok():\n    pass\n\ndef alt():\n    pass\n",
+        ),
+        ("cycle/alt.py", "def ok():\n    pass\n"),
+        (
+            "cycle/semi.py",
+            "from .real import ok as first; from .alt import ok as second\n\ndef local():\n    from .real import alt as hidden\n    hidden()\n",
+        ),
+        (
+            "cycle/cond.py",
+            "try:\n    from .real import ok as maybe\nexcept ImportError:\n    from .alt import ok as maybe\n",
+        ),
+        (
+            "use.py",
+            "import cycle.a as a\nimport cycle.semi as s\nimport cycle.cond as c\n\ndef run():\n    a.x()\n    a.missing()\n    a.ok()\n    s.first()\n    s.second()\n    s.hidden()\n    c.maybe()\n",
+        ),
+    ])
+    .await;
+    let run_id = project
+        .graph
+        .get_all_nodes()
+        .await
+        .expect("nodes")
+        .into_iter()
+        .find(|node| node.qualified_name == "use.py::run")
+        .expect("run")
+        .id;
+    let nodes: HashMap<_, _> = project
+        .graph
+        .get_all_nodes()
+        .await
+        .expect("nodes")
+        .into_iter()
+        .map(|node| (node.id.clone(), node.qualified_name))
+        .collect();
+    let mut call_lines: Vec<_> = project
+        .graph
+        .get_all_edges()
+        .await
+        .expect("edges")
+        .into_iter()
+        .filter(|edge| edge.source == run_id && edge.kind == EdgeKind::Calls)
+        .map(|edge| (edge.line.unwrap_or(0), nodes[&edge.target].clone()))
+        .collect();
+    call_lines.sort();
+    // 0-indexed lines in `use.py`: 7=a.ok(), 8=s.first(), 9=s.second().
+    // a.x() (5), a.missing() (6), s.hidden() (10) have no link; c.maybe() (11) is ambiguous.
+    assert_eq!(
+        call_lines,
+        [
+            (7, "cycle/real.py::ok".to_string()),
+            (8, "cycle/real.py::ok".to_string()),
+            (9, "cycle/alt.py::ok".to_string()),
+        ]
+    );
+    // `c.maybe()` is ambiguous between `cycle/real.py::ok` and `cycle/alt.py::ok`,
+    // and public ambiguity queries must strip `<py-import:...>` evidence.
+    assert_eq!(project.ambiguous().await, [("c.maybe".to_string(), 2)]);
+    let real_ok = project
+        .graph
+        .get_all_nodes()
+        .await
+        .expect("nodes")
+        .into_iter()
+        .find(|node| node.qualified_name == "cycle/real.py::ok")
+        .expect("real ok");
+    let naming = project
+        .graph
+        .db()
+        .get_ambiguous_calls_naming(&real_ok.id)
+        .await
+        .expect("ambiguous naming");
+    assert_eq!(naming.len(), 1);
+    assert_eq!(naming[0].reference_name, "c.maybe");
+
+    project
+        .sync(&[(
+            "cycle/semi.py",
+            "from .alt import ok as first; from .real import ok as second\n",
+        )])
+        .await;
+    project
+        .sync(&[("cycle/cond.py", "from .real import ok as maybe\n")])
+        .await;
+    assert!(project.ambiguous().await.is_empty());
 }

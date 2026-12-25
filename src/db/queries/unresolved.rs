@@ -191,8 +191,8 @@ impl Database {
         Ok(page)
     }
 
-    /// [`Self::get_unresolved_refs_after`] with the call evidence that the
-    /// resolver reads from the names of C++ calls.
+    /// [`Self::get_unresolved_refs_after`] with the evidence that the
+    /// resolver reads from the names of C++ and Python references.
     pub(crate) async fn get_raw_unresolved_refs_after(
         &self,
         after_id: i64,
@@ -249,6 +249,19 @@ impl Database {
         &self,
         source_ids: &[String],
     ) -> Result<Vec<UnresolvedRef>> {
+        let mut references = self.get_raw_unresolved_refs_for_sources(source_ids).await?;
+        for reference in &mut references {
+            remove_call_evidence(reference);
+        }
+        Ok(references)
+    }
+
+    /// [`Self::get_unresolved_refs_for_sources`] with the evidence that shows
+    /// which Python references go through an import.
+    pub(crate) async fn get_raw_unresolved_refs_for_sources(
+        &self,
+        source_ids: &[String],
+    ) -> Result<Vec<UnresolvedRef>> {
         let mut out = Vec::new();
         for chunk in source_ids.chunks(500) {
             let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
@@ -272,7 +285,7 @@ impl Database {
             out.extend(
                 collect_rows(
                     &mut rows,
-                    row_to_unresolved_ref,
+                    row_to_raw_unresolved_ref,
                     "get_unresolved_refs_for_sources",
                 )
                 .await?,
@@ -300,8 +313,8 @@ impl Database {
         Ok(references)
     }
 
-    /// [`Self::get_unresolved_refs_at_sites`] with the call evidence that the
-    /// resolver reads from the names of C++ calls.
+    /// [`Self::get_unresolved_refs_at_sites`] with the evidence that the
+    /// resolver reads from the names of C++ and Python references.
     pub(crate) async fn get_raw_unresolved_refs_at_sites(
         &self,
         sites: &[(String, u32)],
