@@ -463,6 +463,31 @@ async fn unrelated_functions_with_the_same_name_are_a_tie() {
 }
 
 #[tokio::test]
+async fn a_function_of_a_member_struct_is_no_member_of_the_outer_class() {
+    let (_dir, ts) = index(&[(
+        "sink.cpp",
+        "struct Outer {
+  struct Sink { void run(int a) {} int count; } sink;
+  struct { void operator=(const void*) {} } any;
+};
+",
+    )])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    let members: BTreeSet<String> = nodes
+        .iter()
+        .filter(|node| matches!(node.kind, NodeKind::Method | NodeKind::Field))
+        .map(|node| node.qualified_name.replace("sink.cpp::", ""))
+        .collect();
+    assert!(members.contains("Outer::Sink::run"), "{members:?}");
+    assert!(members.contains("Outer::Sink::count"), "{members:?}");
+    assert!(members.contains("Outer::sink"), "{members:?}");
+    for ghost in ["Outer::run", "Outer::count", "Outer::operator="] {
+        assert!(!members.contains(ghost), "{members:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_definition_for_each_platform_leaves_the_declaration() {
     let definition = "#include \"signal.hpp\"
 void Signal::dump(void* context) {}

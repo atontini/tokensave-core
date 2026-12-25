@@ -1438,7 +1438,7 @@ impl CppExtractor {
         // Check if this is actually a method declaration (has a function_declarator).
         // `int (*Resolve)(const char*)` wraps its name in a parenthesized_declarator instead: a
         // function POINTER member, whose name a method visit never finds.
-        if let Some(declarator) = Self::find_descendant_by_kind(node, "function_declarator") {
+        if let Some(declarator) = Self::find_in_declarators(node, "function_declarator") {
             if find_child_by_kind(declarator, "parenthesized_declarator").is_none() {
                 Self::visit_class_method_declaration(state, node);
                 return;
@@ -1446,7 +1446,7 @@ impl CppExtractor {
         }
 
         // It's a field
-        let name = Self::find_descendant_by_kind(node, "field_identifier")
+        let name = Self::find_in_declarators(node, "field_identifier")
             .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
 
         if name == "<anonymous>" {
@@ -2969,6 +2969,22 @@ impl CppExtractor {
     fn is_pure_virtual(state: &ExtractionState, node: TsNode<'_>) -> bool {
         let text = state.node_text(node);
         text.contains("= 0")
+    }
+
+    /// Like `find_descendant_by_kind`, without the members of a type that the
+    /// field declares: `struct Sink { void run(); } sink;` declares no `run`.
+    fn find_in_declarators<'a>(node: TsNode<'a>, kind: &str) -> Option<TsNode<'a>> {
+        let mut cursor = node.walk();
+        let mut children = node.children(&mut cursor);
+        children.find_map(|child| {
+            if child.child_by_field_name("body").is_some() {
+                None
+            } else if child.kind() == kind {
+                Some(child)
+            } else {
+                Self::find_descendant_by_kind(child, kind)
+            }
+        })
     }
 
     /// Find the first descendant of a node with a given kind (recursive search).
