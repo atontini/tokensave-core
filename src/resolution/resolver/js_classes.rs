@@ -93,12 +93,70 @@ enum ExportSource {
 #[derive(Default)]
 struct FileExports<'a> {
     classes: Vec<&'a Node>,
+    classes_by_name: HashMap<&'a str, Vec<&'a Node>>,
+    /// Declared classes not assigned to a `exports.<other>` target.
+    direct_by_name: HashMap<&'a str, Vec<&'a Node>>,
+    /// Classes assigned to `exports.<prop>` or `module.exports.<prop>`.
+    cjs_named_exports: HashMap<String, Vec<&'a Node>>,
+    /// Classes assigned to non-CommonJS static members (`Owner.Part = class`).
+    member_targets: HashMap<String, Vec<&'a Node>>,
+    /// Classes assigned directly to `module.exports = class`.
+    cjs_default_exports: Vec<&'a Node>,
     imports: HashMap<String, ModuleBinding>,
     named: HashMap<String, ExportSource>,
     wildcards: Vec<String>,
     default_export: Option<ExportSource>,
     /// Exported non-class bindings that shadow `export * from ...`.
     exported_non_class: HashSet<String>,
+}
+
+fn push_unique<'a>(list: &mut Vec<&'a Node>, node: &'a Node) {
+    if list.last().is_none_or(|prev| prev.id != node.id) {
+        list.push(node);
+    }
+}
+
+fn only_node<'a>(list: Option<&Vec<&'a Node>>) -> Option<&'a Node> {
+    list.and_then(|nodes| (nodes.len() == 1).then(|| nodes[0]))
+}
+
+fn index_class<'a>(entry: &mut FileExports<'a>, node: &'a Node) {
+    entry.classes.push(node);
+    entry
+        .classes_by_name
+        .entry(&node.name)
+        .or_default()
+        .push(node);
+    let targets = assignment_targets(node);
+    let mut has_other_cjs = false;
+    for target in &targets {
+        if target == "module.exports" {
+            push_unique(&mut entry.cjs_default_exports, node);
+            continue;
+        }
+        if is_commonjs_target(target) {
+            has_other_cjs = true;
+            if let Some(prop) = target
+                .strip_prefix("exports.")
+                .or_else(|| target.strip_prefix("module.exports."))
+            {
+                let bucket = entry.cjs_named_exports.entry(prop.to_string()).or_default();
+                push_unique(bucket, node);
+            }
+            continue;
+        }
+        if let Some((_, member)) = target.rsplit_once('.') {
+            let bucket = entry.member_targets.entry(member.to_string()).or_default();
+            push_unique(bucket, node);
+        }
+    }
+    if !has_other_cjs {
+        entry
+            .direct_by_name
+            .entry(&node.name)
+            .or_default()
+            .push(node);
+    }
 }
 
 /// Top-level classes, imports, and re-exports of each JavaScript-family file.
@@ -115,11 +173,8 @@ impl<'a> JsClasses<'a> {
         let is_top_level = !qualified_name_without_file_prefix(node).contains("::");
         match node.kind {
             NodeKind::Class if is_top_level => {
-                self.by_file
-                    .entry(&node.file_path)
-                    .or_default()
-                    .classes
-                    .push(node);
+                let entry = self.by_file.entry(&node.file_path).or_default();
+                index_class(entry, node);
             }
             NodeKind::Function | NodeKind::ArrowFunction if is_top_level => {
                 let entry = self.by_file.entry(&node.file_path).or_default();
@@ -205,12 +260,6 @@ fn is_commonjs_target(target: &str) -> bool {
         || target.starts_with("module.exports.")
 }
 
-fn is_commonjs_named_target(target: &str, name: &str) -> bool {
-    target
-        .strip_suffix(name)
-        .is_some_and(|prefix| prefix == "exports." || prefix == "module.exports.")
-}
-
 /// Replaces JS line and block comments with spaces while leaving string
 /// literals untouched.
 fn strip_js_comments(source: &str) -> String {
@@ -272,6 +321,9 @@ fn strip_js_comments(source: &str) -> String {
 /// any `"class"` substring inside an identifier like `subclass` or `my_class`.
 fn assignment_targets(class: &Node) -> Vec<String> {
     let raw = class.signature.as_deref().unwrap_or_default();
+    if !raw.contains('=') || !raw.contains("class") {
+        return Vec::new();
+    }
     let signature = strip_js_comments(raw);
     let Some(class_pos) = find_class_keyword(&signature) else {
         return Vec::new();
@@ -1189,20 +1241,12 @@ impl<'a> ReferenceResolver<'a> {
         depth: usize,
         visited: &mut Vec<&'a str>,
     ) -> Option<&'a Node> {
-        let only_class = |wanted: &dyn Fn(&Node) -> bool| {
-            let mut matching = info.classes.iter().copied().filter(|class| wanted(class));
-            matching.next().filter(|_| matching.next().is_none())
-        };
         match export {
             ModuleExport::Named(name) => {
-                // 1. Explicit CommonJS export assignment (`exports.X = class ...`
+                // 1. Explicit `CommonJS` export assignment (`exports.X = class ...`
                 //    or `module.exports.X = class ...`) wins over any internal
                 //    class expression name assigned to another property.
-                if let Some(target) = only_class(&|class| {
-                    assignment_targets(class)
-                        .iter()
-                        .any(|target| is_commonjs_named_target(target, name))
-                }) {
+                if let Some(target) = only_node(info.cjs_named_exports.get(name)) {
                     return Some(target);
                 }
                 // 2. Explicit re-export or CJS export entry.
@@ -1210,26 +1254,12 @@ impl<'a> ReferenceResolver<'a> {
                     return self.follow_export_source(file, info, source, name, depth + 1, visited);
                 }
                 // 3. Static member assignment (`Owner.Part = class ...`).
-                let member = format!(".{name}");
-                if let Some(target) = only_class(&|class| {
-                    assignment_targets(class)
-                        .iter()
-                        .any(|target| !is_commonjs_target(target) && target.ends_with(&member))
-                }) {
+                if let Some(target) = only_node(info.member_targets.get(name)) {
                     return Some(target);
                 }
                 // 4. Declared class of that name, unless exclusively assigned
                 //    to a different `exports.<other>` property.
-                if let Some(target) = only_class(&|class| {
-                    if class.name != name {
-                        return false;
-                    }
-                    let targets = assignment_targets(class);
-                    let has_other_cjs = targets
-                        .iter()
-                        .any(|target| is_commonjs_target(target) && target != "module.exports");
-                    !has_other_cjs
-                }) {
+                if let Some(target) = only_node(info.direct_by_name.get(name)) {
                     return Some(target);
                 }
                 // 5. Exported non-class bindings shadow wildcard re-exports.
@@ -1259,11 +1289,9 @@ impl<'a> ReferenceResolver<'a> {
                 found
             }
             ModuleExport::Default { local } => {
-                if let Some(target) = only_class(&|class| {
-                    assignment_targets(class)
-                        .iter()
-                        .any(|target| target == "module.exports")
-                }) {
+                if let Some(target) =
+                    (info.cjs_default_exports.len() == 1).then(|| info.cjs_default_exports[0])
+                {
                     return Some(target);
                 }
                 if let Some(source) = &info.default_export {
@@ -1276,7 +1304,8 @@ impl<'a> ReferenceResolver<'a> {
                         visited,
                     );
                 }
-                only_class(&|class| class.name == local).or_else(|| only_class(&|_| true))
+                only_node(info.classes_by_name.get(local))
+                    .or_else(|| (info.classes.len() == 1).then(|| info.classes[0]))
             }
         }
     }
@@ -1295,12 +1324,7 @@ impl<'a> ReferenceResolver<'a> {
                 self.follow_module_binding(file, binding, fallback_name, depth, visited)
             }
             ExportSource::Local(local) => {
-                let mut classes = info
-                    .classes
-                    .iter()
-                    .copied()
-                    .filter(|class| class.name == *local);
-                if let Some(class) = classes.next().filter(|_| classes.next().is_none()) {
+                if let Some(class) = only_node(info.classes_by_name.get(local.as_str())) {
                     return Some(class);
                 }
                 let binding = info.imports.get(local)?;
