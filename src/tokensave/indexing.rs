@@ -30,6 +30,9 @@ const PYTHON_IMPORT_REVISION: &str = "1";
 const GO_EXTRACTION_METADATA: &str = "go_extraction_revision";
 // Re-extract Go files for interface methods and typed receivers (#132).
 const GO_EXTRACTION_REVISION: &str = "1";
+const RUST_EXTRACTION_METADATA: &str = "rust_extraction_revision";
+// Re-extract Rust files for items declared inside macro calls (#130).
+const RUST_EXTRACTION_REVISION: &str = "1";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -1165,6 +1168,9 @@ impl TokenSave {
         self.db
             .set_metadata(GO_EXTRACTION_METADATA, GO_EXTRACTION_REVISION)
             .await?;
+        self.db
+            .set_metadata(RUST_EXTRACTION_METADATA, RUST_EXTRACTION_REVISION)
+            .await?;
 
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
@@ -2261,6 +2267,20 @@ impl TokenSave {
                     .extractor_for_file(path)
                     .is_some_and(|extractor| extractor.language_name() == "Go")
         };
+        let backfill_rust = !branch_transition
+            && self
+                .db
+                .get_metadata(RUST_EXTRACTION_METADATA)
+                .await?
+                .as_deref()
+                != Some(RUST_EXTRACTION_REVISION);
+        let legacy_rust = |path: &str| {
+            backfill_rust
+                && self
+                    .registry
+                    .extractor_for_file(path)
+                    .is_some_and(|extractor| extractor.language_name() == "Rust")
+        };
 
         let detection_fingerprint = format!(
             "v2:{:?}:{:?}",
@@ -2305,6 +2325,7 @@ impl TokenSave {
                         || legacy_c(path)
                         || legacy_python(path)
                         || legacy_go(path)
+                        || legacy_rust(path)
                         || (detection_changed && detection_can_change(path))
                         || record.modified_at != *mtime
                         || record.size != *size
@@ -2383,6 +2404,7 @@ impl TokenSave {
                         && !legacy_c(path)
                         && !legacy_python(path)
                         && !legacy_go(path)
+                        && !legacy_rust(path)
                     {
                         // mtime changed but content identical (e.g. touch) —
                         // update stored mtime so we skip it next time
@@ -2803,6 +2825,11 @@ impl TokenSave {
         if backfill_go {
             self.db
                 .set_metadata(GO_EXTRACTION_METADATA, GO_EXTRACTION_REVISION)
+                .await?;
+        }
+        if backfill_rust {
+            self.db
+                .set_metadata(RUST_EXTRACTION_METADATA, RUST_EXTRACTION_REVISION)
                 .await?;
         }
 

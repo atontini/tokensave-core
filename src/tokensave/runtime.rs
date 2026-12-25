@@ -714,6 +714,7 @@ mod tests {
             "c_extraction_revision",
             files,
             "int f(int a) { return a; }\n",
+            &files,
         )
         .await;
     }
@@ -722,7 +723,7 @@ mod tests {
     #[tokio::test]
     async fn unchanged_python_files_do_not_count_toward_the_limit() {
         let files = ["one.py", "three.py", "two.py"];
-        assert_refresh_waits("python_import_revision", files, "def f(a): ...\n").await;
+        assert_refresh_waits("python_import_revision", files, "def f(a): ...\n", &files).await;
     }
 
     /// The same holds for Go files (#132).
@@ -733,11 +734,32 @@ mod tests {
             "go_extraction_revision",
             files,
             "package p\n\ntype Q interface{ S() }\n",
+            &files,
         )
         .await;
     }
 
-    async fn assert_refresh_waits(revision: &str, files: [&str; 3], source: &str) {
+    /// The same holds for Rust files (#130).
+    #[tokio::test]
+    async fn unchanged_rust_files_do_not_count_toward_the_limit() {
+        let files = ["one.rs", "three.rs", "two.rs"];
+        // `project` adds `base.rs` and `switch_to_feature` adds `feature.rs`.
+        let expected = ["base.rs", "feature.rs", "one.rs", "three.rs", "two.rs"];
+        assert_refresh_waits(
+            "rust_extraction_revision",
+            files,
+            "pub fn f() {}\n",
+            &expected,
+        )
+        .await;
+    }
+
+    async fn assert_refresh_waits(
+        revision: &str,
+        files: [&str; 3],
+        source: &str,
+        expected: &[&str],
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let initial = project(tmp.path()).await;
         for file in files {
@@ -764,7 +786,7 @@ mod tests {
         assert_eq!(feature.active_branch(), Some("feature"));
         let mut refreshed = feature.sync().await.unwrap().modified_paths;
         refreshed.sort();
-        assert_eq!(refreshed, files);
+        assert_eq!(refreshed, expected);
     }
 
     #[tokio::test]
