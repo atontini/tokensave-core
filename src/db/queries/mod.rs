@@ -205,6 +205,25 @@ pub(crate) fn row_to_file(row: &libsql::Row) -> std::result::Result<FileRecord, 
 pub(crate) fn row_to_unresolved_ref(
     row: &libsql::Row,
 ) -> std::result::Result<UnresolvedRef, libsql::Error> {
+    let mut reference = row_to_raw_unresolved_ref(row)?;
+    remove_call_evidence(&mut reference);
+    Ok(reference)
+}
+
+/// Replaces the name of a C++ call with its spelling in the source, without
+/// the argument count that only the resolver reads.
+fn remove_call_evidence(reference: &mut UnresolvedRef) {
+    let spelling = crate::extraction::cpp_overloads::spelling(&reference.reference_name);
+    if spelling.len() != reference.reference_name.len() {
+        reference.reference_name = spelling.to_string();
+    }
+}
+
+/// Converts a row to an [`UnresolvedRef`] with the stored name, which for a
+/// C++ call may carry the argument count.
+fn row_to_raw_unresolved_ref(
+    row: &libsql::Row,
+) -> std::result::Result<UnresolvedRef, libsql::Error> {
     let kind_str = row.get::<String>(2)?;
 
     Ok(UnresolvedRef {

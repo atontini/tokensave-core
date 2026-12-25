@@ -31,14 +31,31 @@ struct DeclaredFunction<'tree> {
     declarator: TsNode<'tree>,
 }
 
-/// A call by plain name whose arguments can be counted.
+/// An argument that is a name or a call by name.
+struct PossibleMacro {
+    name: String,
+    is_call: bool,
+}
+
+/// A call by plain or qualified name.
 struct CountedCall {
     /// Index of the call's reference in `ExtractionState::unresolved_refs`.
     reference: usize,
-    arguments: usize,
+    /// `None` when a parameter pack takes part.
+    arguments: Option<usize>,
+    /// Names among the arguments that may be macros.
+    possible_macros: Vec<PossibleMacro>,
     /// The callee, with an operator in the form of its node's name.
     spelling: String,
     is_operator: bool,
+}
+
+/// Whether `name` looks like a macro: `MAX_SIZE`, but no template parameter
+/// like `T`.
+fn is_macro_name(name: &str) -> bool {
+    name.len() > 1
+        && name.contains(|c: char| c.is_ascii_uppercase())
+        && !name.contains(|c: char| c.is_ascii_lowercase())
 }
 
 /// Internal state used during AST traversal.
@@ -692,12 +709,57 @@ impl CppExtractor {
 
     /// Extract the function signature (everything except the body).
     fn extract_function_signature(state: &ExtractionState, node: TsNode<'_>) -> String {
-        let text = state.node_text(node);
-        if let Some(brace_pos) = text.find('{') {
-            crate::extraction::collapse_ws(text[..brace_pos].trim())
-        } else {
-            crate::extraction::collapse_ws(text.trim().trim_end_matches(';').trim())
+        let mut function = node;
+        while function.kind() == "template_declaration" {
+            let Some(inner) = find_child_by_kind(function, "template_declaration")
+                .or_else(|| find_child_by_kind(function, "function_definition"))
+            else {
+                break;
+            };
+            function = inner;
         }
+        let body = function
+            .child_by_field_name("body")
+            .or_else(|| find_child_by_kind(function, "compound_statement"));
+        let text = Self::text_without_comments(
+            state,
+            node,
+            body.map_or(node.end_byte(), |body| body.start_byte()),
+        );
+        // The body of `Foo::Foo() try { ... }` is no field of the definition.
+        let text = match text.find('{') {
+            Some(brace) if body.is_none() && function.kind() == "function_definition" => {
+                &text[..brace]
+            }
+            _ => text.as_str(),
+        };
+        crate::extraction::collapse_ws(text.trim().trim_end_matches(';').trim())
+    }
+
+    /// The source of `node` up to the byte `end`, with a space for each
+    /// comment: a signature is one line, where `//` would hide its rest.
+    fn text_without_comments(state: &ExtractionState, node: TsNode<'_>, end: usize) -> String {
+        let mut text = Vec::with_capacity(end - node.start_byte());
+        let mut copied = node.start_byte();
+        let mut pending = vec![node];
+        while let Some(current) = pending.pop() {
+            if current.start_byte() >= end {
+                continue;
+            }
+            if current.kind() == "comment" {
+                text.extend_from_slice(&state.source[copied..current.start_byte()]);
+                text.push(b' ');
+                copied = current.end_byte();
+                continue;
+            }
+            let mut cursor = current.walk();
+            let children: Vec<TsNode<'_>> = current.children(&mut cursor).collect();
+            pending.extend(children.into_iter().rev());
+        }
+        if copied < end {
+            text.extend_from_slice(&state.source[copied..end]);
+        }
+        String::from_utf8_lossy(&text).into_owned()
     }
 
     // -------------------------------------------------------
@@ -742,16 +804,21 @@ impl CppExtractor {
     fn visit_class_method_declaration(state: &mut ExtractionState, node: TsNode<'_>) {
         let is_pure_virtual = Self::is_pure_virtual(state, node);
 
-        let name =
-            Self::extract_function_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
+        // `friend T* make<T>();` names a specialization of a function outside
+        // the class, not a member.
+        let is_friend_specialization = node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "friend_declaration")
+            && Self::function_name_declarator(node)
+                .is_some_and(|declarator| declarator.kind() == "template_function");
+        let name = Self::extract_function_name(state, node)
+            .filter(|_| !is_friend_specialization)
+            .unwrap_or_else(|| "<anonymous>".to_string());
 
         // Check if constructor
         if let Some((class_name, _)) = state.node_stack.last() {
             if name == *class_name {
-                let text = state.node_text(node);
-                let signature = Some(crate::extraction::collapse_ws(
-                    text.trim().trim_end_matches(';').trim(),
-                ));
+                let signature = Some(Self::extract_function_signature(state, node));
                 let docstring = Self::extract_docstring(state, node);
                 let start_line = node.start_position().row as u32;
                 let end_line = node.end_position().row as u32;
@@ -807,10 +874,7 @@ impl CppExtractor {
             }
         }
 
-        let text = state.node_text(node);
-        let signature = Some(crate::extraction::collapse_ws(
-            text.trim().trim_end_matches(';').trim(),
-        ));
+        let signature = Some(Self::extract_function_signature(state, node));
         let docstring = Self::extract_docstring(state, node);
         let start_line = node.start_position().row as u32;
         let end_line = node.end_position().row as u32;
@@ -942,10 +1006,7 @@ impl CppExtractor {
         let declared = Self::declared_function(state, node);
         let qualified_name = Self::function_qualified_name(state, declared.as_ref());
         let name = declared.map_or_else(|| "<anonymous>".to_string(), |declared| declared.name);
-        let text = state.node_text(node);
-        let signature = Some(crate::extraction::collapse_ws(
-            text.trim().trim_end_matches(';').trim(),
-        ));
+        let signature = Some(Self::extract_function_signature(state, node));
         let docstring = Self::extract_docstring(state, node);
         let start_line = node.start_position().row as u32;
         let end_line = node.end_position().row as u32;
@@ -1579,15 +1640,15 @@ impl CppExtractor {
             None => format!("{}::{}", state.qualified_prefix(), name),
         };
         let id = generate_node_id(&state.file_path, &NodeKind::Template, &name, start_line);
-        let text = state.node_text(node);
-        let signature = text
-            .find('{')
-            .map(|pos| crate::extraction::collapse_ws(text[..pos].trim()))
-            .or_else(|| {
-                Some(crate::extraction::collapse_ws(
-                    text.trim().trim_end_matches(';').trim(),
-                ))
-            });
+        let signature = if declared.is_some() {
+            Some(Self::extract_function_signature(state, node))
+        } else {
+            let text = state.node_text(node);
+            let end = text.find('{').unwrap_or(text.len());
+            Some(crate::extraction::collapse_ws(
+                text[..end].trim().trim_end_matches(';').trim(),
+            ))
+        };
 
         let graph_node = Node {
             id: id.clone(),
@@ -2627,8 +2688,7 @@ impl CppExtractor {
         }
     }
 
-    /// Reads a call by plain or qualified name. `None` for any other callee
-    /// and for arguments that cannot be counted.
+    /// Reads a call by plain or qualified name. `None` for any other callee.
     fn counted_call(state: &ExtractionState, call: TsNode<'_>) -> Option<CountedCall> {
         let callee = call.child_by_field_name("function")?;
         let mut leaf = callee;
@@ -2653,17 +2713,36 @@ impl CppExtractor {
             return None;
         }
         let mut count = 0;
+        let mut has_pack = false;
+        let mut possible_macros = Vec::new();
         let mut cursor = arguments.walk();
         for argument in arguments.named_children(&mut cursor) {
             match argument.kind() {
-                "comment" => {}
-                "parameter_pack_expansion" => return None,
-                _ => count += 1,
+                "comment" => continue,
+                "parameter_pack_expansion" => has_pack = true,
+                "identifier" => possible_macros.push(PossibleMacro {
+                    name: state.node_text(argument),
+                    is_call: false,
+                }),
+                "call_expression" => {
+                    if let Some(function) = argument
+                        .child_by_field_name("function")
+                        .filter(|function| function.kind() == "identifier")
+                    {
+                        possible_macros.push(PossibleMacro {
+                            name: state.node_text(function),
+                            is_call: true,
+                        });
+                    }
+                }
+                _ => {}
             }
+            count += 1;
         }
         Some(CountedCall {
             reference: state.unresolved_refs.len(),
-            arguments: count,
+            arguments: (!has_pack).then_some(count),
+            possible_macros,
             spelling: format!("{scope}{name}"),
             is_operator,
         })
@@ -2672,7 +2751,8 @@ impl CppExtractor {
     /// Adds the argument count to the calls that a name alone cannot settle:
     /// those by qualified name, whose declaration and definition are often in
     /// other files, and those that name the calling function or one declared
-    /// more than once in this file.
+    /// more than once in this file. The count is unknown when an argument is a
+    /// parameter pack or a macro that may stand for several arguments.
     ///
     /// By name and distance alone, `merge(a, 2)` inside `merge(int)` is a call
     /// of the caller. An operator called by name (`Base::operator=(other)`) is
@@ -2681,7 +2761,14 @@ impl CppExtractor {
     fn record_overload_evidence(state: &mut ExtractionState) {
         let mut declarations: HashMap<&str, usize> = HashMap::new();
         let mut callers: HashMap<&str, &str> = HashMap::new();
+        // Whether each macro of this file may stand for several arguments.
+        let mut macros: HashMap<&str, bool> = HashMap::new();
         for node in &state.nodes {
+            if node.kind == NodeKind::PreprocessorDef {
+                let directive = node.signature.as_deref().unwrap_or_default();
+                let is_list = cpp_overloads::expands_to_several_arguments(directive, &node.name);
+                *macros.entry(node.name.as_str()).or_default() |= is_list;
+            }
             if cpp_overloads::is_overloadable(&node.kind) {
                 *declarations.entry(node.name.as_str()).or_default() += 1;
                 callers.insert(node.id.as_str(), node.name.as_str());
@@ -2696,7 +2783,14 @@ impl CppExtractor {
             let is_own_name = callers.get(reference.from_node_id.as_str()) == Some(&name);
             let is_qualified = call.spelling.contains("::");
             if is_qualified || call.is_operator || is_overloaded || is_own_name {
-                reference.reference_name = cpp_overloads::encode(call.arguments, &call.spelling);
+                let has_unknown_macro = call.possible_macros.iter().any(|argument| {
+                    match macros.get(argument.name.as_str()) {
+                        Some(is_list) => *is_list,
+                        None => argument.is_call && is_macro_name(&argument.name),
+                    }
+                });
+                let arguments = call.arguments.filter(|_| !has_unknown_macro);
+                reference.reference_name = cpp_overloads::encode(arguments, &call.spelling);
             }
         }
     }

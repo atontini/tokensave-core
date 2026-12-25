@@ -1299,7 +1299,7 @@ impl TokenSave {
             let mut fetch_span = crate::profile::span(ResolvePhase::RefFetch);
             let page = self
                 .db
-                .get_unresolved_refs_after(cursor, Self::RESOLVE_BATCH)
+                .get_raw_unresolved_refs_after(cursor, Self::RESOLVE_BATCH)
                 .await?;
             fetch_span.add_rows(page.len() as u64, 0);
             fetch_span.finish();
@@ -1349,7 +1349,7 @@ impl TokenSave {
                     .collect();
                 sites.sort_unstable();
                 sites.dedup();
-                let members = self.db.get_unresolved_refs_at_sites(&sites).await?;
+                let members = self.db.get_raw_unresolved_refs_at_sites(&sites).await?;
                 append_missing_site_refs(&mut refs, members);
             }
             if let Some(mut span) = filter_span.take() {
@@ -2036,12 +2036,15 @@ impl TokenSave {
                 .get_metadata(RAILS_ROUTE_REFERENCES_METADATA)
                 .await?
                 .is_none();
-        let backfill_cpp = self
-            .db
-            .get_metadata(CPP_EXTRACTION_METADATA)
-            .await?
-            .as_deref()
-            != Some(CPP_EXTRACTION_REVISION);
+        // The automatic sync after a branch switch has a limit of files, which
+        // unchanged ones must not use up. The next full sync refreshes them.
+        let backfill_cpp = !branch_transition
+            && self
+                .db
+                .get_metadata(CPP_EXTRACTION_METADATA)
+                .await?
+                .as_deref()
+                != Some(CPP_EXTRACTION_REVISION);
         let legacy_cpp = |path: &str| {
             backfill_cpp
                 && db_map
@@ -2049,7 +2052,8 @@ impl TokenSave {
                     .is_some_and(|record| record.kind == FileKind::Code)
                 && self.may_be_cpp(path)
         };
-        let backfill_java = self.registry.extractor_for_language("java").is_some()
+        let backfill_java = !branch_transition
+            && self.registry.extractor_for_language("java").is_some()
             && self
                 .db
                 .get_metadata(JAVA_CALL_EVIDENCE_METADATA)

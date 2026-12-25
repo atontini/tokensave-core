@@ -859,6 +859,7 @@ pub struct ReferenceResolver<'a> {
     swift_package_roots: HashSet<&'a str>,
     java: java::JavaIndex<'a>,
     rust_imports: rust_modules::RustImports<'a>,
+    cpp_includes: cpp::IncludeIndex<'a>,
 }
 
 /// References paired with their position in the slice `resolve_all` was given,
@@ -876,6 +877,7 @@ impl<'a> ReferenceResolver<'a> {
         let mut file_nodes: HashMap<&'a str, &'a Node> = HashMap::new();
         let mut java = java::JavaIndex::default();
         let mut rust_imports = rust_modules::RustImports::default();
+        let mut cpp_includes = cpp::IncludeIndex::default();
 
         // Several lookups take the first of equally good candidates, so index
         // the nodes in source order. Database order changes when an edited
@@ -894,6 +896,7 @@ impl<'a> ReferenceResolver<'a> {
         for &node in &ordered {
             java.insert(node);
             rust_imports.insert(node);
+            cpp_includes.insert(node);
             node_id_cache.insert(node.id.as_str(), node);
             if node.kind == NodeKind::File {
                 file_nodes.insert(node.file_path.as_str(), node);
@@ -1016,6 +1019,7 @@ impl<'a> ReferenceResolver<'a> {
             file_nodes,
             java,
             rust_imports,
+            cpp_includes,
         }
     }
 

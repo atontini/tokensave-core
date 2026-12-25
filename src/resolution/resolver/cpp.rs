@@ -5,16 +5,22 @@
 //! Both nodes carry the same qualified name, so a call is matched against the
 //! qualified names visible from the caller's scope and then led to the
 //! definition.
+//!
+//! The graph has neither base classes nor `using` directives for a call, so a
+//! function found by scope in an unrelated file proves little. Functions in
+//! the caller's file and in the headers it includes come first, and a call
+//! that may mean functions in several unrelated places is a tie.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use super::{
-    is_c_family, is_header_path, is_unsupported_declaration, lang_from_path, path_scope,
-    qualified_name_without_file_prefix, simple_ref_name, Reachability, CROSS_FILE_BLOCKLIST,
-    PATH_TAIL_MATCH, SCORED_MATCH_CONFIDENCE,
+    is_c_family, is_header_path, lang_from_path, path_scope, qualified_name_without_file_prefix,
+    simple_ref_name, Reachability, CROSS_FILE_BLOCKLIST, PATH_TAIL_MATCH, SCORED_MATCH_CONFIDENCE,
 };
 use super::{
     AmbiguousCall, Node, NodeKind, ReferenceResolver, ResolvedBy, ResolvedRef, UnresolvedRef,
+    Visibility,
 };
 pub(super) use crate::extraction::cpp_overloads::decode as decode_call;
 use crate::extraction::cpp_overloads::{self, Parameters};
@@ -31,6 +37,49 @@ const STD_NAMESPACE: &str = "std";
 /// The segment that names an unnamed namespace. Code outside it uses its
 /// members without that segment.
 const UNNAMED_NAMESPACE: &str = "<anonymous>";
+
+/// The `#include` directives of each C++ file.
+#[derive(Default)]
+pub(super) struct IncludeIndex<'a> {
+    by_file: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> IncludeIndex<'a> {
+    pub(super) fn insert(&mut self, node: &'a Node) {
+        if node.kind != NodeKind::Include {
+            return;
+        }
+        let mut path = node.name.as_str();
+        while let Some(rest) = path.strip_prefix("../").or_else(|| path.strip_prefix("./")) {
+            path = rest;
+        }
+        self.by_file
+            .entry(node.file_path.as_str())
+            .or_default()
+            .push(path);
+    }
+
+    /// Whether `file` is `other` or includes it. An indirect include does not
+    /// count: a change in the file between them would not resolve the calls
+    /// in `file` again.
+    fn reaches(&self, file: &str, other: &str) -> bool {
+        file == other
+            || self.by_file.get(file).is_some_and(|includes| {
+                includes.iter().any(|include| {
+                    other
+                        .strip_suffix(include)
+                        .is_some_and(|folder| folder.is_empty() || folder.ends_with('/'))
+                })
+            })
+    }
+}
+
+/// The functions with the called name in the innermost scope that has one.
+struct InScope<'a> {
+    functions: Vec<&'a Node>,
+    /// Whether that is the global scope.
+    is_global: bool,
+}
 
 /// What a call can bind to.
 enum Overloads<'a> {
@@ -82,9 +131,10 @@ impl<'a> Candidate<'a> {
     /// Default values stand in the declaration only, so a definition accepts
     /// what a declaration in `all` with the same parameters accepts. Without
     /// that declaration, the default values of a scoped definition
-    /// (`void Foo::run(int a)`) are unknown.
-    fn fit(&self, arguments: usize, all: &[Self]) -> Fit {
-        let Some(parameters) = &self.parameters else {
+    /// (`void Foo::run(int a)`) are unknown. An unknown number of arguments
+    /// fits every function.
+    fn fit(&self, arguments: Option<usize>, all: &[Self]) -> Fit {
+        let (Some(arguments), Some(parameters)) = (arguments, &self.parameters) else {
             return Fit::Yes;
         };
         if !parameters.rejects(arguments) {
@@ -111,6 +161,14 @@ impl<'a> Candidate<'a> {
         }
     }
 
+    /// Whether both nodes stand for one function: a declaration and its
+    /// definition, or two variants of a function behind `#if`.
+    fn is_same_function(&self, other: &Self) -> bool {
+        let (name, other_name) = (scoped_name(self.node), scoped_name(other.node));
+        self.has_same_parameters(other)
+            && (names_function(&name, &other_name) || names_function(&other_name, &name))
+    }
+
     fn is_scoped_definition(&self) -> bool {
         is_definition(self.node)
             && self
@@ -126,7 +184,7 @@ impl<'a> ReferenceResolver<'a> {
     pub(super) fn resolve_cpp_overload(
         &self,
         uref: &UnresolvedRef,
-        arguments: usize,
+        arguments: Option<usize>,
         spelling: &str,
     ) -> Option<ResolvedRef> {
         match self.find_cpp_overloads(uref, arguments, spelling) {
@@ -150,7 +208,7 @@ impl<'a> ReferenceResolver<'a> {
     fn resolve_cpp_path_tail(
         &self,
         uref: &UnresolvedRef,
-        arguments: usize,
+        arguments: Option<usize>,
         spelling: &str,
     ) -> Option<ResolvedRef> {
         if is_outside_graph(spelling) {
@@ -172,6 +230,7 @@ impl<'a> ReferenceResolver<'a> {
         })?;
         let target = self.node_id_cache.get(found.target_node_id.as_str())?;
         let is_possible = target.id != uref.from_node_id
+            && !is_private_to_other_file(target, &uref.file_path)
             && Candidate::new(target).fit(arguments, &[]) == Fit::Yes;
         is_possible.then(|| ResolvedRef {
             original: uref.clone(),
@@ -184,14 +243,19 @@ impl<'a> ReferenceResolver<'a> {
     pub(super) fn explain_cpp_tie(
         &self,
         uref: &UnresolvedRef,
-        arguments: usize,
+        arguments: Option<usize>,
         spelling: &str,
     ) -> Option<AmbiguousCall> {
         let nodes = match self.find_cpp_overloads(uref, arguments, spelling) {
             Overloads::Tied(nodes) => nodes,
             Overloads::OutOfScope if !is_outside_graph(spelling) => {
-                let name = simple_ref_name(spelling);
-                match self.cpp_overload_by_name(uref, arguments, name) {
+                let named = self.cpp_candidates_by_name(uref, simple_ref_name(spelling));
+                let accepted: Vec<&Node> = named
+                    .iter()
+                    .filter(|candidate| candidate.fit(arguments, &named) != Fit::No)
+                    .map(|candidate| candidate.node)
+                    .collect();
+                match self.select_cpp_overload_by_name(uref, arguments, &accepted, &named) {
                     Overloads::Tied(nodes) => nodes,
                     _ => return None,
                 }
@@ -222,7 +286,9 @@ impl<'a> ReferenceResolver<'a> {
     /// definition of the one function it can name. `None` leaves an overloaded
     /// name to the strategies for every language.
     pub(super) fn resolve_cpp_qualified_call(&self, uref: &UnresolvedRef) -> Option<ResolvedRef> {
-        let mut in_scope = self.cpp_functions_in_scope(uref, &uref.reference_name);
+        let mut in_scope = self
+            .cpp_functions_in_scope(uref, &uref.reference_name)
+            .functions;
         in_scope.retain(|node| node.kind != NodeKind::Template);
         let is_overloaded = in_scope.iter().enumerate().any(|(index, node)| {
             in_scope[index + 1..].iter().any(|other| {
@@ -240,17 +306,66 @@ impl<'a> ReferenceResolver<'a> {
     fn find_cpp_overloads(
         &self,
         uref: &UnresolvedRef,
-        arguments: usize,
+        arguments: Option<usize>,
         spelling: &str,
     ) -> Overloads<'a> {
-        let in_scope = self.cpp_functions_in_scope(uref, spelling);
-        if !in_scope.is_empty() {
-            return self.select_cpp_overload(uref, arguments, &in_scope);
-        }
+        let InScope {
+            functions,
+            is_global,
+        } = self.cpp_functions_in_scope(uref, spelling);
         if spelling.contains("::") {
-            return Overloads::OutOfScope;
+            return if functions.is_empty() {
+                Overloads::OutOfScope
+            } else {
+                self.select_cpp_overload(uref, arguments, &functions)
+            };
         }
-        self.cpp_overload_by_name(uref, arguments, spelling)
+        let is_reachable =
+            |node: &&Node| self.cpp_includes.reaches(&uref.file_path, &node.file_path);
+        if functions.iter().any(is_reachable) {
+            return self.select_cpp_overload(uref, arguments, &functions);
+        }
+
+        let named = self.cpp_candidates_by_name(uref, spelling);
+        let has_fit = |candidate: &&Candidate<'_>| candidate.fit(arguments, &named) != Fit::No;
+        let is_in_scope = |node: &Node| functions.iter().any(|other| other.id == node.id);
+        let (mut accepted, mut others): (Vec<&Node>, Vec<&Node>) = named
+            .iter()
+            .filter(has_fit)
+            .map(|candidate| candidate.node)
+            .partition(|node| is_in_scope(node));
+        // Only a member of the class or of a derived one calls a member by its
+        // bare name. A friend function is stored as a member too, so members
+        // stay when there is nothing else.
+        if self.is_free_function(uref)
+            && (!functions.is_empty() || others.iter().any(|node| !self.is_member(node)))
+        {
+            others.retain(|node| !self.is_member(node));
+        }
+        let (reachable, unrelated): (Vec<&Node>, Vec<&Node>) =
+            others.into_iter().partition(is_reachable);
+        if functions.is_empty() || (is_global && !reachable.is_empty()) || accepted.is_empty() {
+            // Functions near the caller that take another number of arguments
+            // point to an overload that is not indexed, not to a function
+            // somewhere else.
+            let has_near_overload = named.iter().any(|candidate| is_reachable(&candidate.node));
+            if reachable.is_empty() && has_near_overload {
+                return Overloads::None;
+            }
+            let pool = if reachable.is_empty() {
+                &unrelated
+            } else {
+                &reachable
+            };
+            return self.select_cpp_overload_by_name(uref, arguments, pool, &named);
+        }
+        // The function may be inherited, or come from a `using` directive.
+        let rivals = if is_global { unrelated } else { reachable };
+        if rivals.is_empty() {
+            return self.select_cpp_overload(uref, arguments, &functions);
+        }
+        accepted.extend(rivals);
+        Overloads::Tied(accepted)
     }
 
     /// The functions named by `spelling` in the innermost scope of the caller
@@ -258,7 +373,7 @@ impl<'a> ReferenceResolver<'a> {
     ///
     /// Inside `cv::OpA::run`, a call of `merge` looks for `cv::OpA::merge`,
     /// then `cv::merge`, then `merge`, as C++ does.
-    fn cpp_functions_in_scope(&self, uref: &UnresolvedRef, spelling: &str) -> Vec<&'a Node> {
+    fn cpp_functions_in_scope(&self, uref: &UnresolvedRef, spelling: &str) -> InScope<'a> {
         let (is_global, path) = match spelling.strip_prefix("::") {
             Some(path) => (true, path),
             None => (false, spelling),
@@ -269,12 +384,17 @@ impl<'a> ReferenceResolver<'a> {
             .into_iter()
             .flatten()
             .filter(|node| {
-                cpp_overloads::is_overloadable(&node.kind) && is_cpp_family(&node.file_path)
+                cpp_overloads::is_overloadable(&node.kind)
+                    && is_cpp_family(&node.file_path)
+                    && !is_private_to_other_file(node, &uref.file_path)
             })
             .map(|node| (*node, scoped_name(node)))
             .collect();
         if named.is_empty() {
-            return Vec::new();
+            return InScope {
+                functions: Vec::new(),
+                is_global: true,
+            };
         }
         let caller = self
             .node_id_cache
@@ -297,7 +417,10 @@ impl<'a> ReferenceResolver<'a> {
                 }
             }
             if !found.is_empty() || scope.is_empty() {
-                return found;
+                return InScope {
+                    functions: found,
+                    is_global: scope.is_empty(),
+                };
             }
         }
     }
@@ -306,7 +429,7 @@ impl<'a> ReferenceResolver<'a> {
     fn select_cpp_overload(
         &self,
         uref: &UnresolvedRef,
-        arguments: usize,
+        arguments: Option<usize>,
         in_scope: &[&'a Node],
     ) -> Overloads<'a> {
         let candidates: Vec<Candidate<'a>> =
@@ -363,64 +486,121 @@ impl<'a> ReferenceResolver<'a> {
             })
     }
 
-    /// Selects among all functions with the called name. This covers an
-    /// inherited member and a name from a `using` directive.
-    fn cpp_overload_by_name(
-        &self,
-        uref: &UnresolvedRef,
-        arguments: usize,
-        name: &str,
-    ) -> Overloads<'a> {
-        let named: Vec<Candidate<'a>> = self
-            .name_cache
+    /// Every function with the called name that the caller's file could reach.
+    fn cpp_candidates_by_name(&self, uref: &UnresolvedRef, name: &str) -> Vec<Candidate<'a>> {
+        self.name_cache
             .get(name)
             .into_iter()
             .flatten()
-            .filter(|node| self.is_candidate(uref, node))
-            .map(|node| Candidate::new(node))
-            .collect();
-        let is_certain = |node: &Node| {
-            named.iter().any(|candidate| {
-                candidate.node.id == node.id && candidate.fit(arguments, &named) == Fit::Yes
+            .filter(|node| {
+                is_cpp_family(&node.file_path)
+                    && !is_private_to_other_file(node, &uref.file_path)
+                    && (node.kind == NodeKind::Template || self.is_candidate(uref, node))
             })
-        };
-        let accepted: Vec<&Node> = named
+            .map(|node| Candidate::new(node))
+            .collect()
+    }
+
+    /// Selects the function that a call by name alone means. This covers an
+    /// inherited member and a name from a `using` directive.
+    ///
+    /// `pool` holds the functions to choose from, and `named` all with that
+    /// name.
+    fn select_cpp_overload_by_name(
+        &self,
+        uref: &UnresolvedRef,
+        arguments: Option<usize>,
+        pool: &[&'a Node],
+        named: &[Candidate<'a>],
+    ) -> Overloads<'a> {
+        let is_common = CROSS_FILE_BLOCKLIST.contains(&simple_ref_name(&uref.reference_name));
+        let pool: Vec<&Candidate<'a>> = named
             .iter()
-            .filter(|candidate| candidate.fit(arguments, &named) != Fit::No)
-            .map(|candidate| candidate.node)
+            .filter(|candidate| pool.iter().any(|node| node.id == candidate.node.id))
+            .filter(|candidate| !is_common || candidate.node.file_path == uref.file_path)
             .collect();
-        if let [only] = accepted.as_slice() {
-            let is_reliable =
-                only.file_path == uref.file_path || !CROSS_FILE_BLOCKLIST.contains(&name);
-            return if is_reliable && is_certain(only) {
-                Overloads::One(only, ResolvedBy::ExactMatch)
-            } else {
-                Overloads::None
-            };
+        let Some(first) = pool.first() else {
+            return Overloads::None;
+        };
+        let has_template = pool
+            .iter()
+            .any(|candidate| candidate.node.kind == NodeKind::Template);
+        let mut definitions = pool
+            .iter()
+            .filter(|candidate| is_definition(candidate.node))
+            .map(|candidate| candidate.node.file_path.as_str());
+        // Unrelated programs in one project may define the same function.
+        let is_defined_twice = definitions
+            .next()
+            .is_some_and(|file| definitions.any(|other| other != file));
+        if has_template
+            || is_defined_twice
+            || pool
+                .iter()
+                .any(|candidate| !first.is_same_function(candidate))
+        {
+            return Overloads::Tied(pool.iter().map(|candidate| candidate.node).collect());
         }
-        if CROSS_FILE_BLOCKLIST.contains(&name) {
+        if pool
+            .iter()
+            .all(|candidate| candidate.fit(arguments, named) == Fit::Unknown)
+        {
             return Overloads::None;
         }
-        let winners = Self::find_best_matches(uref, &accepted, &self.import_index);
-        let mut nodes = accepted
+        let nodes: Vec<&Node> = named
             .iter()
-            .copied()
-            .filter(|node| winners.iter().any(|winner| winner.id == node.id));
-        match (nodes.next(), nodes.next()) {
-            (Some(best), None) => {
-                if !is_certain(best)
-                    || is_unsupported_declaration(uref, best, &accepted, &self.node_id_cache)
-                {
-                    Overloads::None
-                } else {
-                    Overloads::One(best, ResolvedBy::ExactMatchScored)
-                }
-            }
-            (Some(first), Some(second)) => {
-                Overloads::Tied([first, second].into_iter().chain(nodes).collect())
-            }
-            (None, _) => Overloads::None,
-        }
+            .filter(|candidate| {
+                candidate.node.kind != NodeKind::Template && first.is_same_function(candidate)
+            })
+            .map(|candidate| candidate.node)
+            .collect();
+        self.cpp_definition(uref, &nodes)
+            .map_or(Overloads::None, |node| {
+                Overloads::One(node, ResolvedBy::ExactMatch)
+            })
+    }
+
+    /// Whether the caller is known to be no member of a class.
+    fn is_free_function(&self, uref: &UnresolvedRef) -> bool {
+        let Some(caller) = self
+            .node_id_cache
+            .get(uref.from_node_id.as_str())
+            .filter(|caller| caller.kind == NodeKind::Function)
+        else {
+            return false;
+        };
+        let name = scoped_name(caller);
+        let Some((scope, _)) = name.rsplit_once("::") else {
+            return true;
+        };
+        // `void ns::f()` outside of `namespace ns` may define a member of a
+        // class `ns`.
+        caller
+            .parent_id
+            .as_deref()
+            .and_then(|parent| self.node_id_cache.get(parent))
+            .is_some_and(|parent| {
+                let namespace = scoped_name(parent);
+                let namespace = namespace.trim_end_matches(UNNAMED_NAMESPACE);
+                parent.kind == NodeKind::Namespace && namespace.trim_end_matches("::") == scope
+            })
+    }
+
+    /// Whether `node` is declared in the body of a class.
+    fn is_member(&self, node: &Node) -> bool {
+        let is_in_class = |node: &Node| {
+            matches!(
+                node.kind,
+                NodeKind::Method | NodeKind::AbstractMethod | NodeKind::Constructor
+            )
+        };
+        is_in_class(node)
+            || self
+                .name_cache
+                .get(node.name.as_str())
+                .into_iter()
+                .flatten()
+                .any(|other| is_in_class(other) && scoped_name(other) == scoped_name(node))
     }
 
     /// The node to link among the declarations and definitions of one
@@ -481,14 +661,32 @@ fn scoped_name(node: &Node) -> Cow<'_, str> {
     }
 }
 
+/// Whether `node` is a function that only its own source file can call: a
+/// `static` one, or one in an unnamed namespace.
+fn is_private_to_other_file(node: &Node, file: &str) -> bool {
+    let is_source_file = matches!(
+        node.file_path.rsplit('.').next(),
+        Some("c" | "cc" | "cpp" | "cxx" | "c++" | "cu" | "m" | "mm" | "metal")
+    );
+    is_source_file
+        && node.file_path != file
+        && ((node.kind == NodeKind::Function && node.visibility == Visibility::Private)
+            || node
+                .qualified_name
+                .contains(&format!("::{UNNAMED_NAMESPACE}::")))
+}
+
 /// Whether a qualified name that matches no scope in the graph names nothing
-/// in it: a global function (`::close`) or a member of `std`.
+/// in it: a global function (`::close`) or a member of `std`. Only a standard
+/// library has names like `std::__throw`, and it often opens `std` with a
+/// macro.
 fn is_outside_graph(spelling: &str) -> bool {
-    spelling.rsplit_once("::").is_some_and(|(qualifier, _)| {
+    spelling.rsplit_once("::").is_some_and(|(qualifier, name)| {
         qualifier.is_empty()
-            || qualifier
-                .split("::")
-                .any(|segment| segment == STD_NAMESPACE)
+            || (!name.starts_with('_')
+                && qualifier
+                    .split("::")
+                    .any(|segment| segment == STD_NAMESPACE))
     })
 }
 

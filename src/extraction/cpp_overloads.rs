@@ -5,6 +5,8 @@
 //! argument count of a call that such a name leaves open, and the resolver
 //! compares it with the parameter lists in the signatures.
 
+use std::borrow::Cow;
+
 use crate::types::NodeKind;
 
 const PREFIX: &str = "<cpp-call:";
@@ -27,16 +29,45 @@ const BUILTIN_TYPE_WORDS: &[&str] = &[
     "signed", "unsigned", "float", "double", "auto",
 ];
 
-/// Prefixes `spelling` with the call's argument count.
-pub(super) fn encode(arguments: usize, spelling: &str) -> String {
-    format!("{PREFIX}{arguments}{SUFFIX}{spelling}")
+/// Stands for the count of arguments that only the preprocessor or a template
+/// instantiation knows.
+const UNKNOWN_COUNT: &str = "?";
+
+/// Prefixes `spelling` with the call's argument count, if it is known.
+pub(super) fn encode(arguments: Option<usize>, spelling: &str) -> String {
+    match arguments {
+        Some(arguments) => format!("{PREFIX}{arguments}{SUFFIX}{spelling}"),
+        None => format!("{PREFIX}{UNKNOWN_COUNT}{SUFFIX}{spelling}"),
+    }
 }
 
-/// The argument count and the source spelling of a reference that
+/// The argument count, if known, and the source spelling of a reference that
 /// [`encode`] produced.
-pub(crate) fn decode(reference: &str) -> Option<(usize, &str)> {
+pub(crate) fn decode(reference: &str) -> Option<(Option<usize>, &str)> {
     let (arguments, spelling) = reference.strip_prefix(PREFIX)?.split_once(SUFFIX)?;
-    Some((arguments.parse().ok()?, spelling))
+    if arguments == UNKNOWN_COUNT {
+        return Some((None, spelling));
+    }
+    Some((Some(arguments.parse().ok()?), spelling))
+}
+
+/// Whether the `#define` in `directive` may stand for several arguments:
+/// `#define PAIR(a, b) a, b` does.
+pub(super) fn expands_to_several_arguments(directive: &str, name: &str) -> bool {
+    let directive = mask_literals(directive);
+    let rest = directive
+        .split_once("define")
+        .and_then(|(_, rest)| rest.trim_start().strip_prefix(name));
+    let Some(rest) = rest else {
+        return false;
+    };
+    // Only a parenthesis right after the name opens a parameter list.
+    let body = if rest.starts_with('(') {
+        rest.split_once(')').map_or("", |(_, body)| body)
+    } else {
+        rest
+    };
+    !top_level_positions(body, b',').is_empty()
 }
 
 /// The reference as written in the source, without its call evidence.
@@ -71,6 +102,7 @@ impl Parameters {
     /// signature has no complete parameter list for it: extraction cuts a
     /// signature at the first brace, which may be a default value.
     pub fn from_signature(signature: &str, name: &str) -> Option<Self> {
+        let signature = &mask_literals(signature);
         let (list, rest) = parameter_list(signature, name)?;
         let mut parameters = Self {
             types: Vec::new(),
@@ -107,6 +139,43 @@ impl Parameters {
     pub fn rejects(&self, arguments: usize) -> bool {
         arguments < self.required || (arguments > self.types.len() && !self.is_variadic)
     }
+}
+
+/// Replaces the contents of character and string literals, whose commas and
+/// brackets are no syntax, with underscores.
+fn mask_literals(text: &str) -> Cow<'_, str> {
+    if !text.contains(['\'', '"']) {
+        return Cow::Borrowed(text);
+    }
+    let mut masked = String::with_capacity(text.len());
+    let mut quote = None;
+    let mut is_escaped = false;
+    for c in text.chars() {
+        match quote {
+            Some(open) if c == open && !is_escaped => {
+                quote = None;
+                masked.push(c);
+            }
+            Some(_) => {
+                is_escaped = c == '\\' && !is_escaped;
+                masked.push('_');
+            }
+            // `1'000` has a digit separator, `u8',' ` a literal.
+            None if c == '"' || (c == '\'' && !ends_with_number(&masked)) => {
+                quote = Some(c);
+                masked.push(c);
+            }
+            None => masked.push(c),
+        }
+    }
+    Cow::Owned(masked)
+}
+
+fn ends_with_number(text: &str) -> bool {
+    let start = text
+        .rfind(|c: char| !is_word(c) && c != '\'')
+        .map_or(0, |at| at + 1);
+    text[start..].starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// The text between the parentheses that follow `name`, and the text after
@@ -259,11 +328,15 @@ mod tests {
 
     #[test]
     fn evidence_round_trips_and_stays_in_the_sql_range() {
-        let encoded = encode(2, "cv::merge");
-        assert_eq!(decode(&encoded), Some((2, "cv::merge")));
+        let encoded = encode(Some(2), "cv::merge");
+        assert_eq!(decode(&encoded), Some((Some(2), "cv::merge")));
         assert_eq!(spelling(&encoded), "cv::merge");
         assert!((EVIDENCE_RANGE_START..EVIDENCE_RANGE_END).contains(&encoded.as_str()));
         assert_eq!(spelling("cv::merge"), "cv::merge");
+
+        let unknown = encode(None, "merge");
+        assert_eq!(decode(&unknown), Some((None, "merge")));
+        assert!((EVIDENCE_RANGE_START..EVIDENCE_RANGE_END).contains(&unknown.as_str()));
     }
 
     #[test]
@@ -320,6 +393,41 @@ mod tests {
 
         let variadic = parameters("int log(const char* format, ...)", "log");
         assert!(variadic.rejects(0) && !variadic.rejects(1) && !variadic.rejects(9));
+    }
+
+    #[test]
+    fn a_literal_has_no_syntax() {
+        for (signature, required, count) in [
+            ("void f(const char* s, char d = ',')", 1, 2),
+            ("void f(const char* s = \"a, (b\", int n = 0)", 0, 2),
+            ("void f(char q = '\\'', char p = ')')", 0, 2),
+            ("void f(int n = 1'000, wchar_t c = L',')", 0, 2),
+        ] {
+            let parameters = parameters(signature, "f");
+            assert_eq!(
+                (parameters.required, parameters.types.len()),
+                (required, count),
+                "{signature}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_macro_may_expand_to_several_arguments() {
+        for (directive, expected) in [
+            ("#define NARG(a, b) a, b", true),
+            ("#define NARG 1, 2", true),
+            ("#define NARG(a, b) max(a, b)", false),
+            ("#define NARG(a, b) (a, b)", false),
+            ("#define NARG ','", false),
+            ("#define NARG", false),
+        ] {
+            assert_eq!(
+                expands_to_several_arguments(directive, "NARG"),
+                expected,
+                "{directive}"
+            );
+        }
     }
 
     #[test]
