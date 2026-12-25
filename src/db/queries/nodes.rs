@@ -1,7 +1,18 @@
 //! Node CRUD queries.
 use super::*;
+use crate::extraction::python_imports;
 use crate::profile::DbOp;
 use std::fmt::Write as _;
+
+/// Restores the source spelling of Python calls through an import.
+fn spell_python_references(calls: &mut [AmbiguousCall]) {
+    for call in calls {
+        let spelling = python_imports::spelling(&call.reference_name);
+        if spelling.len() != call.reference_name.len() {
+            call.reference_name = spelling.to_string();
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Node operations
@@ -907,6 +918,7 @@ impl Database {
                 candidate_node_ids: serde_json::from_str(&encoded).unwrap_or_default(),
             });
         }
+        spell_python_references(&mut out);
         Ok(out)
     }
 
@@ -983,6 +995,7 @@ impl Database {
                 candidate_node_ids,
             });
         }
+        spell_python_references(&mut out);
         Ok(out)
     }
 
@@ -1098,7 +1111,8 @@ impl Database {
     /// keeps only the named declarator's type and its private and static
     /// modifiers for resolution.
     /// A Java `import static` keeps its signature so the resolver can tell it
-    /// from a type import with the same name.
+    /// from a type import with the same name. A Python import that binds
+    /// another name than the declaration's keeps its statement too.
     pub async fn get_all_nodes_for_resolution(&self) -> Result<Vec<Node>> {
         let mut rows = self
             .conn()
@@ -1106,7 +1120,10 @@ impl Database {
                 "SELECT id, kind, name, qualified_name, file_path,
                     start_line, end_line, start_column, end_column,
                     NULL AS docstring,
-                    CASE WHEN file_path LIKE '%.gd'
+                    CASE WHEN file_path LIKE '%.py' AND kind = 'use'
+                              AND (signature LIKE 'import %' OR signature LIKE '% as %')
+                         THEN signature
+                         WHEN file_path LIKE '%.gd'
                               AND kind IN ('class', 'inner_class', 'function', 'method', 'field')
                          THEN signature
                          WHEN file_path LIKE '%.cs'
@@ -1231,6 +1248,28 @@ impl Database {
         }
         out.sort_unstable();
         Ok(out)
+    }
+
+    /// The stored [`crate::resolution::import_surface`] of a Python file.
+    pub(crate) async fn python_import_surface_by_file(
+        &self,
+        file_path: &str,
+    ) -> Result<Vec<String>> {
+        let mut rows = self
+            .conn()
+            .query(
+                "SELECT signature FROM nodes WHERE file_path = ?1 AND kind IN ('file', 'use')",
+                params![file_path],
+            )
+            .await?;
+        let mut is_indexed = false;
+        let mut imports = Vec::new();
+        while let Some(row) = rows.next().await? {
+            is_indexed = true;
+            imports.extend(row.get::<Option<String>>(0)?);
+        }
+        let imports = imports.iter().map(String::as_str);
+        Ok(crate::resolution::import_surface(is_indexed, imports))
     }
 
     /// Deletes a file's nodes, edges, references, vectors and ambiguity records.

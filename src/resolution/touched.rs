@@ -29,6 +29,7 @@
 
 use std::collections::HashSet;
 
+use super::touched_python::TouchedPython;
 use crate::types::{Node, NodeKind, UnresolvedRef};
 
 /// The identity of one reference, for scoping the ambiguity replacement to the
@@ -123,6 +124,7 @@ pub struct TouchedSet {
     import_aliases: HashSet<String>,
     csharp_changed: bool,
     java_changed: bool,
+    python: TouchedPython,
 }
 
 impl TouchedSet {
@@ -144,6 +146,18 @@ impl TouchedSet {
     /// rebind calls in files that name none of the changed declarations.
     pub(crate) fn touch_java_surface(&mut self, old: &[String], new: &[String]) {
         self.java_changed |= old != new;
+    }
+
+    /// Records the import surface of a Python file before and after this sync
+    /// (see [`super::import_surface`]).
+    pub(crate) fn touch_python_surface(&mut self, path: &str, old: &[String], new: &[String]) {
+        self.python.touch_surface(path, old, new);
+    }
+
+    /// Completes the set once every node of this sync is recorded. `nodes` are
+    /// all nodes of the graph.
+    pub(crate) fn follow_python_imports(&mut self, nodes: &[Node]) {
+        self.python.follow(nodes, &self.names);
     }
 
     /// Records nodes that were inserted or deleted this sync.
@@ -184,6 +198,7 @@ impl TouchedSet {
             || (self.java_changed && super::resolver::lang_from_path(file_path) == "java")
             || self.names.contains(reference_name)
             || self.names.contains(super::target_ref_name(reference_name))
+            || self.python.needs_resolve(reference_name, &self.names)
             || (self.csharp_changed
                 && super::resolver::xaml_reference_name(file_path, reference_name)
                     .and_then(|name| name.split_once("::"))

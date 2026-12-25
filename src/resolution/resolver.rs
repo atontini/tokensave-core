@@ -4,8 +4,10 @@ use std::path::Path;
 
 mod frameworks;
 mod java;
+mod python_imports;
 mod rust_modules;
 
+pub(super) use python_imports::{module_path, renaming_statement};
 pub(super) use rust_modules::{import_aliases, path_type};
 
 use super::constants::{
@@ -16,6 +18,7 @@ use super::constants::{
 };
 use super::rust_crates::RustCrates;
 use crate::extraction::is_vue_option_member;
+use crate::extraction::python_imports::ImportEvidence;
 use crate::extraction::swift_constants::SWIFT_TRAILING_CLOSURE_LABEL;
 use crate::types::{
     AmbiguousCall, Edge, EdgeKind, Node, NodeKind, ResolutionResult, ResolvedBy, ResolvedRef,
@@ -860,6 +863,7 @@ pub struct ReferenceResolver<'a> {
     /// `Tests/<Target>/` directly below one of these are `SwiftPM` targets.
     swift_package_roots: HashSet<&'a str>,
     java: java::JavaIndex<'a>,
+    python: python_imports::PythonModules<'a>,
     rust_imports: rust_modules::RustImports<'a>,
     /// Which Rust crates of the project can use each other. Without it, every
     /// crate can use every other.
@@ -880,6 +884,7 @@ impl<'a> ReferenceResolver<'a> {
         let mut suffix_cache: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
         let mut file_nodes: HashMap<&'a str, &'a Node> = HashMap::new();
         let mut java = java::JavaIndex::default();
+        let mut python = python_imports::PythonModules::default();
         let mut rust_imports = rust_modules::RustImports::default();
 
         // Several lookups take the first of equally good candidates, so index
@@ -898,6 +903,7 @@ impl<'a> ReferenceResolver<'a> {
 
         for &node in &ordered {
             java.insert(node);
+            python.insert(node);
             rust_imports.insert(node);
             node_id_cache.insert(node.id.as_str(), node);
             if node.kind == NodeKind::File {
@@ -1020,6 +1026,7 @@ impl<'a> ReferenceResolver<'a> {
             swift_package_roots: swift_package_roots(&file_nodes),
             file_nodes,
             java,
+            python,
             rust_imports,
             rust_crates: RustCrates::default(),
         }
@@ -1044,6 +1051,9 @@ impl<'a> ReferenceResolver<'a> {
     pub fn resolve_one(&self, uref: &UnresolvedRef) -> Option<ResolvedRef> {
         if let frameworks::Dispatch::Handled(result) = frameworks::resolve(self, uref) {
             return result;
+        }
+        if let Some(evidence) = ImportEvidence::decode(&uref.reference_name) {
+            return self.resolve_python_import(uref, evidence);
         }
         if uref.reference_kind == EdgeKind::Uses
             && lang_from_path(&uref.file_path) == "java"
@@ -1531,6 +1541,8 @@ impl<'a> ReferenceResolver<'a> {
                     || self.is_known_name(simple_ref_name(&uref.reference_name))
                     || self.is_relative_import(uref)
                     || self.is_csharp_new_candidate(uref)
+                    // A package can export a declaration under another name.
+                    || ImportEvidence::decode(&uref.reference_name).is_some()
             });
 
         let results: Vec<_> = candidates
@@ -3317,6 +3329,9 @@ impl<'a> ReferenceResolver<'a> {
             .is_some_and(|node| node.kind == NodeKind::Route)
         {
             return None;
+        }
+        if let Some(evidence) = ImportEvidence::decode(&uref.reference_name) {
+            return self.explain_python_import(uref, evidence);
         }
         if !matches!(
             uref.reference_kind,

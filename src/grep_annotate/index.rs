@@ -15,6 +15,7 @@ use super::hit::bare_hit;
 use super::hit::path_hit;
 use super::plan::AnnotatePlan;
 use crate::errors::Result;
+use crate::extraction::python_imports;
 use crate::tokensave::TokenSave;
 
 /// Maximum number of files whose facts stay in memory.
@@ -432,7 +433,8 @@ impl Index {
             let encoded: String = row.get(2)?;
             facts.ambiguous.push(Ambiguous {
                 line: stored_line(&row, 0)?,
-                leaf: crate::resolution::simple_ref_name(&reference_name).to_string(),
+                leaf: crate::resolution::simple_ref_name(python_imports::spelling(&reference_name))
+                    .to_string(),
                 candidates: serde_json::from_str(&encoded).unwrap_or_default(),
             });
         }

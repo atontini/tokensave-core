@@ -709,18 +709,35 @@ mod tests {
     /// The one-time extraction of C files (#134) is left to the next full sync.
     #[tokio::test]
     async fn unchanged_c_files_do_not_count_toward_the_limit() {
+        let files = ["one.c", "three.c", "two.c"];
+        assert_refresh_waits(
+            "c_extraction_revision",
+            files,
+            "int f(int a) { return a; }\n",
+        )
+        .await;
+    }
+
+    /// The same holds for Python files (#131).
+    #[tokio::test]
+    async fn unchanged_python_files_do_not_count_toward_the_limit() {
+        let files = ["one.py", "three.py", "two.py"];
+        assert_refresh_waits("python_import_revision", files, "def f(a): ...\n").await;
+    }
+
+    async fn assert_refresh_waits(revision: &str, files: [&str; 3], source: &str) {
         let tmp = tempfile::tempdir().unwrap();
         let initial = project(tmp.path()).await;
-        for file in ["one.c", "two.c", "three.c"] {
-            std::fs::write(tmp.path().join(file), "int f(int a) { return a; }\n").unwrap();
+        for file in files {
+            std::fs::write(tmp.path().join(file), source).unwrap();
         }
         git(tmp.path(), &["add", "."]);
-        git(tmp.path(), &["commit", "-m", "c files"]);
+        git(tmp.path(), &["commit", "-m", "source files"]);
         initial.sync().await.unwrap();
         // An index from before the revision existed.
         let conn = initial.db.conn();
-        let age = "DELETE FROM metadata WHERE key = 'c_extraction_revision'";
-        conn.execute(age, ()).await.unwrap();
+        let age = "DELETE FROM metadata WHERE key = ?1";
+        conn.execute(age, [revision]).await.unwrap();
         let mut config = load_config(tmp.path()).unwrap();
         config.max_auto_sync_files = 1;
         save_config(tmp.path(), &config).unwrap();
@@ -735,7 +752,7 @@ mod tests {
         assert_eq!(feature.active_branch(), Some("feature"));
         let mut refreshed = feature.sync().await.unwrap().modified_paths;
         refreshed.sort();
-        assert_eq!(refreshed, ["one.c", "three.c", "two.c"]);
+        assert_eq!(refreshed, files);
     }
 
     #[tokio::test]
