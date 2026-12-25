@@ -324,18 +324,18 @@ impl<'a> ReferenceResolver<'a> {
             functions,
             is_global,
         } = self.cpp_functions_in_scope(uref, spelling);
-        let has_named_scope = !is_global || spelling.trim_start_matches("::").contains("::");
+        let is_qualified = spelling.trim_start_matches("::").contains("::");
         if spelling.contains("::") {
             return if functions.is_empty() {
                 Overloads::OutOfScope
             } else {
-                self.select_cpp_overload(uref, arguments, &functions, has_named_scope)
+                self.select_cpp_overload(uref, arguments, &functions, is_qualified)
             };
         }
         let is_reachable =
             |node: &&Node| self.cpp_includes.reaches(&uref.file_path, &node.file_path);
         if functions.iter().any(is_reachable) {
-            return self.select_cpp_overload(uref, arguments, &functions, has_named_scope);
+            return self.select_cpp_overload(uref, arguments, &functions, is_qualified);
         }
 
         let named = self.cpp_candidates_by_name(uref, spelling);
@@ -374,7 +374,7 @@ impl<'a> ReferenceResolver<'a> {
         // The function may be inherited, or come from a `using` directive.
         let rivals = if is_global { unrelated } else { reachable };
         if rivals.is_empty() {
-            return self.select_cpp_overload(uref, arguments, &functions, has_named_scope);
+            return self.select_cpp_overload(uref, arguments, &functions, is_qualified);
         }
         accepted.extend(rivals);
         Overloads::Tied(accepted)
@@ -443,7 +443,7 @@ impl<'a> ReferenceResolver<'a> {
         uref: &UnresolvedRef,
         arguments: Option<usize>,
         in_scope: &[&'a Node],
-        has_named_scope: bool,
+        is_qualified: bool,
     ) -> Overloads<'a> {
         let candidates: Vec<Candidate<'a>> =
             in_scope.iter().map(|node| Candidate::new(node)).collect();
@@ -474,9 +474,10 @@ impl<'a> ReferenceResolver<'a> {
                 visible.push(candidate);
             }
         }
-        // The file may include the declaration indirectly. A global function
-        // of another file may belong to another program.
-        if visible.is_empty() && has_named_scope {
+        // The file may include the declaration indirectly. Only a qualified
+        // name is certain then: the function that a plain call would reach may
+        // belong to another class or program.
+        if visible.is_empty() && is_qualified {
             visible = accepted;
         }
         let nodes: Vec<&Node> = visible.iter().map(|candidate| candidate.node).collect();

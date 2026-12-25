@@ -554,14 +554,43 @@ void put(int a) {}
 void put(int a, int b, int c) {}
 }
 void user() { t::put(1, 2); }
+void global() { ::t::put(1, 2); }
+namespace t {
+void inside() { t::put(1, 2); }
+}
 ",
         ),
     ])
     .await;
     assert_eq!(
         calls(&ts).await,
-        set(&["use.cpp:6 user -> base.cpp:3 t::put"])
+        set(&[
+            "use.cpp:6 user -> base.cpp:3 t::put",
+            "use.cpp:7 global -> base.cpp:3 t::put",
+            "use.cpp:9 t::inside -> base.cpp:3 t::put",
+        ])
     );
+}
+
+#[tokio::test]
+async fn a_plain_call_does_not_reach_a_class_of_the_same_name_elsewhere() {
+    let (_dir, ts) = index(&[
+        (
+            "a.cpp",
+            "struct S { void m(int a); void run(); };
+void S::m(int a) {}
+void S::run() { m(1, 2); }
+",
+        ),
+        (
+            "b.cpp",
+            "struct S { void m(int a, int b); };
+void S::m(int a, int b) {}
+",
+        ),
+    ])
+    .await;
+    assert_eq!(calls(&ts).await, set(&[]));
 }
 
 #[tokio::test]
