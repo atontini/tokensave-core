@@ -445,6 +445,7 @@ impl GoExtractor {
             if let Some(params) = node.child_by_field_name("parameters") {
                 Self::bind_parameter_list(state, params, &mut scopes);
             }
+            Self::bind_result_parameters(state, node, &mut scopes);
             Self::extract_call_sites_with_scopes(state, body, &id, &mut scopes);
         }
     }
@@ -520,6 +521,7 @@ impl GoExtractor {
             if let Some(params) = node.child_by_field_name("parameters") {
                 Self::bind_parameter_list(state, params, &mut scopes);
             }
+            Self::bind_result_parameters(state, node, &mut scopes);
             Self::extract_call_sites_with_scopes(state, body, &id, &mut scopes);
         }
     }
@@ -645,65 +647,90 @@ impl GoExtractor {
         }
     }
 
-    /// Extract a single field from a `field_declaration` node.
+    /// Extract one or more fields from a `field_declaration` node.
+    ///
+    /// Go allows comma-separated field names sharing a type (`a, b Querier`),
+    /// so emit one `Field` node per `field_identifier` (or `<anonymous>` for
+    /// embedded fields with no explicit name).
     fn extract_single_field(state: &mut ExtractionState, node: TsNode<'_>) {
-        let name = find_child_by_kind(node, "field_identifier")
-            .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
-        let visibility = Self::go_visibility(&name);
+        let mut names = Vec::new();
+        let mut cursor = node.walk();
+        if cursor.goto_first_child() {
+            loop {
+                if cursor.field_name() == Some("name") {
+                    let child = cursor.node();
+                    if child.kind() == "field_identifier" {
+                        names.push(state.node_text(child));
+                    }
+                }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        if names.is_empty() {
+            names.push("<anonymous>".to_string());
+        }
         let text = state.node_text(node);
+        let signature = Some(text.trim().to_string());
         let start_line = node.start_position().row as u32;
         let end_line = node.end_position().row as u32;
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
-        let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Field, &name, start_line);
+        let tag_node = find_child_by_kind(node, "raw_string_literal");
 
-        let graph_node = Node {
-            id: id.clone(),
-            kind: NodeKind::Field,
-            name: name.clone(),
-            qualified_name,
-            file_path: state.file_path.clone(),
-            start_line,
-            attrs_start_line: start_line,
-            end_line,
-            start_column,
-            end_column,
-            signature: Some(text.trim().to_string()),
-            docstring: None,
-            visibility,
-            is_async: false,
-            branches: 0,
-            loops: 0,
-            returns: 0,
-            max_nesting: 0,
-            unsafe_blocks: 0,
-            unchecked_calls: 0,
-            assertions: 0,
-            cognitive_complexity: 0,
-            distinct_operators: 0,
-            distinct_operands: 0,
-            total_operators: 0,
-            total_operands: 0,
-            updated_at: state.timestamp,
-            parent_id: None,
-        };
-        state.nodes.push(graph_node);
+        for name in names {
+            let visibility = Self::go_visibility(&name);
+            let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
+            let id = generate_node_id(&state.file_path, &NodeKind::Field, &name, start_line);
 
-        // Contains edge from parent (the struct).
-        if let Some(parent_id) = state.parent_node_id() {
-            state.edges.push(Edge {
-                source: parent_id.to_string(),
-                target: id.clone(),
-                kind: EdgeKind::Contains,
-                line: Some(start_line),
-                resolved_by: None,
-            });
-        }
+            let graph_node = Node {
+                id: id.clone(),
+                kind: NodeKind::Field,
+                name: name.clone(),
+                qualified_name,
+                file_path: state.file_path.clone(),
+                start_line,
+                attrs_start_line: start_line,
+                end_line,
+                start_column,
+                end_column,
+                signature: signature.clone(),
+                docstring: None,
+                visibility,
+                is_async: false,
+                branches: 0,
+                loops: 0,
+                returns: 0,
+                max_nesting: 0,
+                unsafe_blocks: 0,
+                unchecked_calls: 0,
+                assertions: 0,
+                cognitive_complexity: 0,
+                distinct_operators: 0,
+                distinct_operands: 0,
+                total_operators: 0,
+                total_operands: 0,
+                updated_at: state.timestamp,
+                parent_id: None,
+            };
+            state.nodes.push(graph_node);
 
-        // Extract struct tags (raw_string_literal in field_declaration).
-        if let Some(tag_node) = find_child_by_kind(node, "raw_string_literal") {
-            Self::extract_struct_tag(state, tag_node, &name, &id);
+            // Contains edge from parent (the struct).
+            if let Some(parent_id) = state.parent_node_id() {
+                state.edges.push(Edge {
+                    source: parent_id.to_string(),
+                    target: id.clone(),
+                    kind: EdgeKind::Contains,
+                    line: Some(start_line),
+                    resolved_by: None,
+                });
+            }
+
+            // Extract struct tags (raw_string_literal in field_declaration).
+            if let Some(tag_node) = tag_node {
+                Self::extract_struct_tag(state, tag_node, &name, &id);
+            }
         }
     }
 
@@ -890,7 +917,7 @@ impl GoExtractor {
             start_line,
         );
         // Keep IDs unique if two interfaces declare same-named methods on one line.
-        if state.nodes.iter().any(|existing| existing.id == id) {
+        if !state.go_interface_method_ids.insert(id.clone()) {
             let disambiguated = format!("{qualified_name}@{start_column}");
             id = generate_node_id(
                 &state.file_path,
@@ -898,6 +925,7 @@ impl GoExtractor {
                 &disambiguated,
                 start_line,
             );
+            state.go_interface_method_ids.insert(id.clone());
         }
 
         let graph_node = Node {
@@ -1369,6 +1397,15 @@ impl GoExtractor {
         }
     }
 
+    /// Bind named return parameters from a function, method, or closure signature.
+    fn bind_result_parameters(state: &ExtractionState, node: TsNode<'_>, scopes: &mut GoScopes) {
+        if let Some(result) = node.child_by_field_name("result") {
+            if result.kind() == "parameter_list" {
+                Self::bind_parameter_list(state, result, scopes);
+            }
+        }
+    }
+
     /// Bind all named parameters in a `parameter_list` into the top scope.
     fn bind_parameter_list(state: &ExtractionState, params: TsNode<'_>, scopes: &mut GoScopes) {
         let mut cursor = params.walk();
@@ -1719,6 +1756,7 @@ impl GoExtractor {
                         if let Some(params) = child.child_by_field_name("parameters") {
                             Self::bind_parameter_list(state, params, scopes);
                         }
+                        Self::bind_result_parameters(state, child, scopes);
                         if let Some(body) = child.child_by_field_name("body") {
                             Self::extract_call_sites_with_scopes(state, body, fn_node_id, scopes);
                         }

@@ -10,6 +10,8 @@ mod python_imports;
 mod rust_modules;
 
 pub(crate) use go::go_embeds_from_refs;
+pub(crate) use go::go_surface;
+pub(crate) use go::go_surface_type_key;
 pub use go::is_go;
 pub(super) use python_imports::{imports, module_path, Import};
 pub(super) use rust_modules::{import_aliases, path_type};

@@ -1230,9 +1230,11 @@ impl TokenSave {
     }
 
     /// Records whether re-extracting (or removing) a Go file changed its
-    /// embedded-interface `extends` surface (#132). Must run before the file's
-    /// stored nodes and refs are deleted.
-    async fn touch_go_embeds(
+    /// typed-receiver resolution surface (embedded-interface `extends` edges,
+    /// `type_alias` targets, struct `field` types, and imports when any of
+    /// those exist) (#132). Must run before the file's stored nodes and refs
+    /// are deleted.
+    async fn touch_go_surface(
         &self,
         touched: &mut TouchedSet,
         path: &str,
@@ -1242,21 +1244,9 @@ impl TokenSave {
         if !crate::resolution::is_go(path) {
             return Ok(());
         }
-        let old = self.db.get_go_extends_surface_by_file(path).await?;
-        let new_names: HashMap<&str, &str> = new_nodes
-            .iter()
-            .map(|node| (node.id.as_str(), node.name.as_str()))
-            .collect();
-        let mut new_surface: Vec<(String, String)> = new_unresolved
-            .iter()
-            .filter(|uref| uref.reference_kind == EdgeKind::Extends)
-            .filter_map(|uref| {
-                let owner = new_names.get(uref.from_node_id.as_str())?;
-                Some(((*owner).to_string(), uref.reference_name.clone()))
-            })
-            .collect();
-        new_surface.sort();
-        touched.touch_go_embeds(&old, &new_surface);
+        let old = self.db.go_surface_by_file(path).await?;
+        let new = crate::resolution::go_surface(new_nodes, new_unresolved);
+        touched.touch_go_surface(&old, &new);
         Ok(())
     }
 
@@ -1810,7 +1800,7 @@ impl TokenSave {
                     touched.touch_file(&path);
                     touched.touch_nodes(&self.db.touched_nodes_by_file(&path).await?);
                     self.touch_java_surface(&mut touched, &path, &[]).await?;
-                    self.touch_go_embeds(&mut touched, &path, &[], &[]).await?;
+                    self.touch_go_surface(&mut touched, &path, &[], &[]).await?;
                     self.db.delete_file(&path).await?;
                     continue;
                 }
@@ -1825,7 +1815,7 @@ impl TokenSave {
                 }
                 touched.touch_nodes(&old);
                 self.touch_java_surface(&mut touched, &path, &[]).await?;
-                self.touch_go_embeds(&mut touched, &path, &[], &[]).await?;
+                self.touch_go_surface(&mut touched, &path, &[], &[]).await?;
                 self.db.delete_file(&path).await?;
             }
         }
@@ -1839,7 +1829,7 @@ impl TokenSave {
             touched.touch_nodes(&self.db.touched_nodes_by_file(&record.path).await?);
             self.touch_java_surface(&mut touched, &record.path, &[])
                 .await?;
-            self.touch_go_embeds(&mut touched, &record.path, &[], &[])
+            self.touch_go_surface(&mut touched, &record.path, &[], &[])
                 .await?;
             self.db.delete_file(&record.path).await?;
             self.db.upsert_file(&record).await?;
@@ -1891,7 +1881,7 @@ impl TokenSave {
             touched.touch_nodes(&node_touch_records(&result.nodes));
             self.touch_java_surface(&mut touched, &file_path, &result.nodes)
                 .await?;
-            self.touch_go_embeds(
+            self.touch_go_surface(
                 &mut touched,
                 &file_path,
                 &result.nodes,
@@ -2531,7 +2521,7 @@ impl TokenSave {
             ruby_changed |= template_changes_reopenings(path, &old_nodes, &[]);
             touched.touch_nodes(&old_nodes);
             self.touch_java_surface(&mut touched, path, &[]).await?;
-            self.touch_go_embeds(&mut touched, path, &[], &[]).await?;
+            self.touch_go_surface(&mut touched, path, &[], &[]).await?;
             self.db.delete_file(path).await?;
         }
 
@@ -2553,6 +2543,8 @@ impl TokenSave {
                 let old_nodes = self.db.touched_nodes_by_file(&record.path).await?;
                 touched.touch_nodes(&old_nodes);
                 self.touch_java_surface(&mut touched, &record.path, &[])
+                    .await?;
+                self.touch_go_surface(&mut touched, &record.path, &[], &[])
                     .await?;
                 self.db.delete_file(&record.path).await?;
             }
@@ -2619,7 +2611,7 @@ impl TokenSave {
             touched.touch_nodes(&node_touch_records(&result.nodes));
             self.touch_java_surface(&mut touched, &file_path, &result.nodes)
                 .await?;
-            self.touch_go_embeds(
+            self.touch_go_surface(
                 &mut touched,
                 &file_path,
                 &result.nodes,

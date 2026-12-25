@@ -95,6 +95,60 @@ pub(crate) fn go_embeds_from_refs(refs: &[UnresolvedRef]) -> HashMap<String, Vec
     embeds
 }
 
+/// Build the Go type-surface key for a single `type_alias` or `field` node if
+/// it carries a resolvable target type (#132).
+pub(crate) fn go_surface_type_key(
+    kind: &NodeKind,
+    qualified_name: &str,
+    signature: Option<&str>,
+) -> Option<String> {
+    match kind {
+        NodeKind::TypeAlias => signature
+            .and_then(parse_go_type_alias_target)
+            .map(|target| format!("a\0{qualified_name}\0{target}")),
+        NodeKind::Field => signature
+            .and_then(parse_go_field_type)
+            .map(|target| format!("f\0{qualified_name}\0{target}")),
+        _ => None,
+    }
+}
+
+/// Build the sorted Go resolution surface from extracted nodes and refs (#132).
+///
+/// Tracks embedded-interface `extends` edges, `type_alias` targets, struct
+/// `field` types, and (when any of those exist in the file) `use` imports so
+/// edits that re-target an alias, field, or embedding through an unchanged
+/// intermediate type invalidate downstream Go `::` references on sync.
+pub(crate) fn go_surface(nodes: &[Node], unresolved_refs: &[UnresolvedRef]) -> Vec<String> {
+    let qn_by_id: HashMap<&str, &str> = nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node.qualified_name.as_str()))
+        .collect();
+    let mut out = Vec::new();
+    let mut imports = Vec::new();
+    for node in nodes {
+        if node.kind == NodeKind::Use {
+            imports.push(format!("u\0{}", node.name));
+        } else if let Some(key) =
+            go_surface_type_key(&node.kind, &node.qualified_name, node.signature.as_deref())
+        {
+            out.push(key);
+        }
+    }
+    for uref in unresolved_refs {
+        if uref.reference_kind == EdgeKind::Extends {
+            if let Some(owner_qn) = qn_by_id.get(uref.from_node_id.as_str()) {
+                out.push(format!("e\0{owner_qn}\0{}", uref.reference_name));
+            }
+        }
+    }
+    if !out.is_empty() {
+        out.extend(imports);
+    }
+    out.sort_unstable();
+    out
+}
+
 impl<'a> ReferenceResolver<'a> {
     /// Resolve a Go typed-receiver call `Type[::field]*::Method` (#132).
     ///
@@ -412,30 +466,95 @@ pub(super) fn parse_go_type_alias_target(signature: &str) -> Option<&str> {
     if !after_type.starts_with(char::is_whitespace) {
         return None;
     }
-    let (lhs, rhs) = after_type.split_once('=')?;
-    if lhs.contains(['{', ';']) {
-        return None;
-    }
-    let rhs = rhs.split("//").next().unwrap_or(rhs);
-    let rhs = rhs.split("/*").next().unwrap_or(rhs).trim();
+    let rhs = find_go_alias_rhs(after_type)?;
     unwrap_go_type_ref(rhs)
+}
+
+/// Find the `=` in a Go type declaration outside comments and string literals,
+/// returning the right-hand side trimmed of leading and trailing comments.
+fn find_go_alias_rhs(after_type: &str) -> Option<&str> {
+    let bytes = after_type.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                let end = after_type[i + 2..].find("*/")?;
+                i += 2 + end + 2;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'`' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'`' {
+                    i += 1;
+                }
+                i = (i + 1).min(bytes.len());
+            }
+            b'{' | b';' => return None,
+            b'=' => return Some(strip_go_rhs_comments(&after_type[i + 1..])),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Skip leading whitespace/comments on a type-alias RHS and slice before any
+/// trailing `//` or `/*` comment.
+fn strip_go_rhs_comments(mut rhs: &str) -> &str {
+    loop {
+        rhs = rhs.trim_start();
+        if let Some(rest) = rhs.strip_prefix("//") {
+            match rest.find('\n') {
+                Some(nl) => rhs = &rest[nl + 1..],
+                None => return "",
+            }
+        } else if let Some(rest) = rhs.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(end) => rhs = &rest[end + 2..],
+                None => return "",
+            }
+        } else {
+            break;
+        }
+    }
+    let end = [rhs.find("//"), rhs.find("/*")]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(rhs.len());
+    rhs[..end].trim()
 }
 
 fn unwrap_go_type_ref(text: &str) -> Option<&str> {
     let trimmed = text.trim();
     let unwrapped = trimmed.strip_prefix('*').map_or(trimmed, str::trim_start);
-    if unwrapped.starts_with(['[', '(', '*'])
-        || unwrapped.starts_with("map[")
-        || unwrapped.starts_with("chan ")
-        || unwrapped.starts_with("<-chan ")
-        || unwrapped.starts_with("func(")
-        || unwrapped.starts_with("func ")
-        || unwrapped.starts_with("struct")
-        || unwrapped.starts_with("interface")
-    {
+    if unwrapped.starts_with(['[', '(', '*']) {
         return None;
     }
     let base = unwrapped.split('[').next().unwrap_or(unwrapped).trim();
+    // Reject bare Go type keywords while allowing identifiers such as
+    // `structure` or `interfaceAdapter`.
+    if matches!(base, "struct" | "interface" | "func" | "map" | "chan") {
+        return None;
+    }
     is_go_type_spelling(base).then_some(base)
 }
 
@@ -482,7 +601,20 @@ mod tests {
         assert_eq!(parse_go_field_type("qs []Querier"), None);
         assert_eq!(parse_go_field_type("m map[string]Querier"), None);
         assert_eq!(parse_go_field_type("x interface{}"), None);
+        assert_eq!(parse_go_field_type("x struct{}"), None);
         assert_eq!(parse_go_field_type("fn func() Querier"), None);
+        assert_eq!(parse_go_field_type("s structure"), Some("structure"));
+        assert_eq!(
+            parse_go_field_type("i *interfaceAdapter"),
+            Some("interfaceAdapter")
+        );
+        assert_eq!(
+            parse_go_field_type("s pkg.structure[T]"),
+            Some("pkg.structure")
+        );
+        assert_eq!(parse_go_field_type("m mapHelper"), Some("mapHelper"));
+        assert_eq!(parse_go_field_type("c channel"), Some("channel"));
+        assert_eq!(parse_go_field_type("f funcRunner"), Some("funcRunner"));
     }
 
     #[test]
@@ -495,7 +627,36 @@ mod tests {
             parse_go_type_alias_target("type Alias[T any] = *Box[T] // note"),
             Some("Box")
         );
+        assert_eq!(
+            parse_go_type_alias_target("type Alias = /* lead */ *storage.Querier /* tail */"),
+            Some("storage.Querier")
+        );
+        assert_eq!(
+            parse_go_type_alias_target("type /* note = Ignored */ Alias = structure"),
+            Some("structure")
+        );
+        assert_eq!(
+            parse_go_type_alias_target("type Adapter = interfaceAdapter[string]"),
+            Some("interfaceAdapter")
+        );
+        assert_eq!(
+            parse_go_type_alias_target("type Handler func() // default = Querier"),
+            None
+        );
+        assert_eq!(
+            parse_go_type_alias_target("type Handler func() /* default = Querier */"),
+            None
+        );
+        assert_eq!(
+            parse_go_type_alias_target("type S struct { Tag string `a:\"=Querier\"` }"),
+            None
+        );
+        assert_eq!(parse_go_type_alias_target("type Bad = struct{}"), None);
+        assert_eq!(parse_go_type_alias_target("type Bad = interface{}"), None);
+        assert_eq!(parse_go_type_alias_target("type Bad = struct"), None);
+        assert_eq!(parse_go_type_alias_target("type Bad = interface"), None);
         assert_eq!(parse_go_type_alias_target("type Defined int"), None);
         assert_eq!(parse_go_type_alias_target("type Slice = []Querier"), None);
+        assert_eq!(parse_go_type_alias_target("type Alias = /* unclosed"), None);
     }
 }

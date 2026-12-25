@@ -717,3 +717,320 @@ async fn indexes_large_interface_and_preserves_incremental_sync_parity() {
     project.graph.sync().await.expect("sync after deleting mid");
     assert_parity_with_fresh(&project).await;
 }
+
+#[tokio::test]
+async fn sync_re_resolves_indirect_type_alias_field_import_and_delete_changes() {
+    let project = Project::new(&[
+        (
+            "q1/q.go",
+            "package q1\n\ntype Querier interface {\n\tSelect() int\n}\n",
+        ),
+        (
+            "q2/q.go",
+            "package q2\n\ntype Querier interface {\n\tSelect() int\n}\n",
+        ),
+        (
+            "p/local.go",
+            r#"package p
+
+type Querier1 interface {
+	Select() int
+}
+
+type Querier2 interface {
+	Select() int
+}
+"#,
+        ),
+        ("p/alias.go", "package p\n\ntype Alias = Querier1\n"),
+        (
+            "p/remote.go",
+            "package p\n\nimport st \"example.com/m/q1\"\n\ntype RemoteAlias = st.Querier\n",
+        ),
+        (
+            "p/chain.go",
+            r#"package p
+
+type Alias2 = Alias
+type RemoteAlias2 = RemoteAlias
+
+type Engine struct {
+	q Alias
+}
+
+type RemoteEngine struct {
+	q RemoteAlias
+}
+"#,
+        ),
+        (
+            "p/run.go",
+            r#"package p
+
+func RunAlias2(a Alias2) int { return a.Select() }
+
+func RunEngine(e Engine) int { return e.q.Select() }
+
+func RunRemoteAlias2(a RemoteAlias2) int { return a.Select() }
+
+func RunRemoteEngine(e RemoteEngine) int { return e.q.Select() }
+"#,
+        ),
+    ])
+    .await;
+
+    assert_eq!(
+        project.calls_from("RunAlias2").await,
+        vec![(
+            "p/local.go::Querier1::Select".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    assert_eq!(
+        project.calls_from("RunEngine").await,
+        vec![(
+            "p/local.go::Querier1::Select".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    assert_eq!(
+        project.calls_from("RunRemoteAlias2").await,
+        vec![(
+            "q1/q.go::Querier::Select".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    assert_eq!(
+        project.calls_from("RunRemoteEngine").await,
+        vec![(
+            "q1/q.go::Querier::Select".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+
+    // 1. Retarget intermediate type Alias = Querier1 -> Querier2 where both
+    // Querier1.Select and Querier2.Select already exist in untouched files.
+    write_files(
+        project.dir.path(),
+        &[("p/alias.go", "package p\n\ntype Alias = Querier2\n")],
+    );
+    project
+        .graph
+        .sync()
+        .await
+        .expect("sync after retargeting Alias");
+    assert_eq!(
+        project.calls_from("RunAlias2").await,
+        vec![(
+            "p/local.go::Querier2::Select".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    assert_eq!(
+        project.calls_from("RunEngine").await,
+        vec![(
+            "p/local.go::Querier2::Select".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    assert_parity_with_fresh(&project).await;
+
+    // 2. Retarget the import alias in p/remote.go while keeping
+    // `type RemoteAlias = st.Querier` textually unchanged.
+    write_files(
+        project.dir.path(),
+        &[(
+            "p/remote.go",
+            "package p\n\nimport st \"example.com/m/q2\"\n\ntype RemoteAlias = st.Querier\n",
+        )],
+    );
+    project
+        .graph
+        .sync()
+        .await
+        .expect("sync after retargeting import alias");
+    assert_eq!(
+        project.calls_from("RunRemoteAlias2").await,
+        vec![(
+            "q2/q.go::Querier::Select".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    assert_eq!(
+        project.calls_from("RunRemoteEngine").await,
+        vec![(
+            "q2/q.go::Querier::Select".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    assert_parity_with_fresh(&project).await;
+
+    // 3. Change struct field type directly in p/chain.go from Alias (Querier2)
+    // to Querier1; untouched RunEngine must rebind cleanly.
+    write_files(
+        project.dir.path(),
+        &[(
+            "p/chain.go",
+            r#"package p
+
+type Alias2 = Alias
+type RemoteAlias2 = RemoteAlias
+
+type Engine struct {
+	q Querier1
+}
+
+type RemoteEngine struct {
+	q RemoteAlias
+}
+"#,
+        )],
+    );
+    project
+        .graph
+        .sync()
+        .await
+        .expect("sync after changing struct field type");
+    assert_eq!(
+        project.calls_from("RunEngine").await,
+        vec![(
+            "p/local.go::Querier1::Select".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    assert_parity_with_fresh(&project).await;
+
+    // 4. Delete p/alias.go during sync() and verify untouched RunAlias2 loses
+    // its stale GoTypedReceiver edge and matches a fresh index.
+    fs::remove_file(project.dir.path().join("p/alias.go")).expect("remove alias.go");
+    project
+        .graph
+        .sync()
+        .await
+        .expect("sync after removing alias.go");
+    let calls = project.calls_from("RunAlias2").await;
+    assert!(
+        calls
+            .iter()
+            .all(|(_, by)| *by != Some(ResolvedBy::GoTypedReceiver)),
+        "stale Alias2 -> Querier2 GoTypedReceiver call edge must be cleared when alias.go is removed, got {calls:?}"
+    );
+    assert_parity_with_fresh(&project).await;
+}
+
+#[tokio::test]
+async fn resolves_keyword_prefixed_types_named_returns_and_multi_name_fields() {
+    let project = Project::new(&[(
+        "types.go",
+        r#"package types
+
+type structure interface {
+	Run() int
+}
+
+type interfaceAdapter interface {
+	Adapt() int
+}
+
+type structureAlias = structure
+type adapterAlias = interfaceAdapter
+
+type Handler func() // default = structure
+
+type Holder struct {
+	a, b interfaceAdapter
+	s    structureAlias
+}
+
+func FromNamedReturn() (q structure) {
+	return q.Run()
+}
+
+func (h *Holder) FromFieldA() int {
+	return h.a.Adapt()
+}
+
+func (h *Holder) FromFieldB() int {
+	return h.b.Adapt()
+}
+
+func (h *Holder) FromFieldS() int {
+	return h.s.Run()
+}
+
+func (h *Holder) FromMethodReturn() (a adapterAlias) {
+	return a.Adapt()
+}
+
+func FromClosureReturn() int {
+	fn := func() (q structure) {
+		return q.Run()
+	}
+	return fn()
+}
+
+func FromHandler(h Handler) int {
+	return h.Run()
+}
+"#,
+    )])
+    .await;
+
+    let nodes = project.nodes().await;
+    assert!(nodes
+        .iter()
+        .any(|n| { n.kind == NodeKind::Field && n.qualified_name == "types.go::Holder::a" }));
+    assert!(nodes
+        .iter()
+        .any(|n| { n.kind == NodeKind::Field && n.qualified_name == "types.go::Holder::b" }));
+
+    assert_eq!(
+        project.calls_from("FromNamedReturn").await,
+        vec![(
+            "types.go::structure::Run".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    assert_eq!(
+        project.calls_from("FromFieldA").await,
+        vec![(
+            "types.go::interfaceAdapter::Adapt".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    assert_eq!(
+        project.calls_from("FromFieldB").await,
+        vec![(
+            "types.go::interfaceAdapter::Adapt".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    assert_eq!(
+        project.calls_from("FromFieldS").await,
+        vec![(
+            "types.go::structure::Run".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    assert_eq!(
+        project.calls_from("FromMethodReturn").await,
+        vec![(
+            "types.go::interfaceAdapter::Adapt".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    assert_eq!(
+        project.calls_from("FromClosureReturn").await,
+        vec![(
+            "types.go::structure::Run".to_string(),
+            Some(ResolvedBy::GoTypedReceiver)
+        )]
+    );
+    let handler_calls = project.calls_from("FromHandler").await;
+    assert!(
+        handler_calls
+            .iter()
+            .all(|(_, by)| *by != Some(ResolvedBy::GoTypedReceiver)),
+        "trailing comment `// default = structure` must not turn Handler into an alias, got {handler_calls:?}"
+    );
+}

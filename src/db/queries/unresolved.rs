@@ -71,38 +71,6 @@ impl Database {
         Ok(out)
     }
 
-    /// Sorted `(owner_name, embedded_type)` pairs for one Go file, used to
-    /// detect embedding changes during incremental sync (#132).
-    pub async fn get_go_extends_surface_by_file(
-        &self,
-        file_path: &str,
-    ) -> Result<Vec<(String, String)>> {
-        let mut rows = self
-            .conn()
-            .query(
-                "SELECT n.name, u.reference_name
-                 FROM unresolved_refs u
-                 JOIN nodes n ON n.id = u.from_node_id
-                 WHERE u.reference_kind = 'extends'
-                   AND u.file_path = ?1
-                 ORDER BY n.name, u.reference_name",
-                [file_path],
-            )
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to query Go extends surface for {file_path}: {e}"),
-                operation: "get_go_extends_surface_by_file".to_string(),
-            })?;
-        let mut out = Vec::new();
-        while let Ok(Some(row)) = rows.next().await {
-            out.push((
-                row.get::<String>(0).unwrap_or_default(),
-                row.get::<String>(1).unwrap_or_default(),
-            ));
-        }
-        Ok(out)
-    }
-
     /// Inserts a single unresolved reference.
     pub async fn insert_unresolved_ref(&self, uref: &UnresolvedRef) -> Result<()> {
         self.conn()

@@ -123,7 +123,7 @@ pub struct TouchedSet {
     /// Names introduced by `use ... as name` in the touched nodes.
     import_aliases: HashSet<String>,
     csharp_changed: bool,
-    go_embeds_changed: bool,
+    go_surface_changed: bool,
     java_changed: bool,
     python: TouchedPython,
 }
@@ -149,11 +149,13 @@ impl TouchedSet {
         self.java_changed |= old != new;
     }
 
-    /// Records a Go file's embedded-interface surface before and after this
-    /// sync. When it changes, Go typed-receiver calls are re-attempted so
-    /// transitive interface embeddings stay consistent (#132).
-    pub(crate) fn touch_go_embeds(&mut self, old: &[(String, String)], new: &[(String, String)]) {
-        self.go_embeds_changed |= old != new;
+    /// Records a Go file's resolution surface (embedded-interface `extends`
+    /// edges, `type_alias` targets, struct `field` types, and imports when any
+    /// of those exist) before and after this sync. When it changes, Go
+    /// typed-receiver calls are re-attempted so indirect aliases, field chains,
+    /// and transitive interface embeddings stay consistent (#132).
+    pub(crate) fn touch_go_surface(&mut self, old: &[String], new: &[String]) {
+        self.go_surface_changed |= old != new;
     }
 
     /// Records the import surface of a Python file before and after this sync
@@ -211,7 +213,7 @@ impl TouchedSet {
                 && super::resolver::xaml_reference_name(file_path, reference_name)
                     .and_then(|name| name.split_once("::"))
                     .is_some_and(|(_, member)| member.contains('.')))
-            || (self.go_embeds_changed
+            || (self.go_surface_changed
                 && super::resolver::is_go(file_path)
                 && reference_name.contains("::"))
             || (super::has_typed_receiver_refs(file_path)
