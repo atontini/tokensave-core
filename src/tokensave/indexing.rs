@@ -1339,6 +1339,33 @@ impl TokenSave {
     /// rounding error against resolving the batch.
     const RESOLVE_BATCH: usize = 25_000;
 
+    /// Indexed selection pays off when only a small portion of the path/name
+    /// inventory needs inspection. Complex invalidation paths are included
+    /// whole, and broad passes retain the sequential row-id scan.
+    async fn affected_reference_filter(
+        &self,
+        touched: &TouchedSet,
+    ) -> Result<Option<(String, String)>> {
+        const MAX_TOUCHED_NAMES: usize = 256;
+        const MAX_SELECTED_FILES: usize = 32;
+        if touched.name_count() > MAX_TOUCHED_NAMES || touched.files().len() > MAX_SELECTED_FILES {
+            return Ok(None);
+        }
+
+        let paths = self.db.unresolved_reference_paths().await?;
+        let candidates: Vec<_> = paths
+            .iter()
+            .filter(|path| touched.files().contains(*path) || touched.needs_file_candidates(path))
+            .collect();
+        if candidates.len() > MAX_SELECTED_FILES || candidates.len() == paths.len() {
+            return Ok(None);
+        }
+
+        let files = serde_json::to_string(&candidates)?;
+        let names = serde_json::to_string(touched.names())?;
+        Ok(Some((files, names)))
+    }
+
     /// Resolve every unresolved reference, a page at a time (#482).
     ///
     /// The resolver's name index is built once and stays global; only the
@@ -1365,20 +1392,34 @@ impl TokenSave {
         } else {
             HashSet::new()
         };
+        let filter = if incremental && stale_sites.is_empty() {
+            self.affected_reference_filter(touched).await?
+        } else {
+            None
+        };
         let touched = incremental.then_some(touched);
         let mut cursor = 0i64;
         let mut resolved: Vec<ResolvedRef> = Vec::new();
         let mut ambiguous: Vec<AmbiguousCall> = Vec::new();
-        let mut total = 0usize;
+        let mut total = if filter.is_some() {
+            self.db.count_unresolved_refs().await?
+        } else {
+            0
+        };
         let mut attempted = 0usize;
         let mut attempted_refs: Vec<AmbiguityRefKey> = Vec::new();
 
         loop {
             let mut fetch_span = crate::profile::span(ResolvePhase::RefFetch);
-            let page = self
-                .db
-                .get_raw_unresolved_refs_after(cursor, Self::RESOLVE_BATCH)
-                .await?;
+            let page = if let Some((files, names)) = &filter {
+                self.db
+                    .get_affected_unresolved_refs_after(cursor, Self::RESOLVE_BATCH, files, names)
+                    .await?
+            } else {
+                self.db
+                    .get_raw_unresolved_refs_after(cursor, Self::RESOLVE_BATCH)
+                    .await?
+            };
             fetch_span.add_rows(page.len() as u64, 0);
             fetch_span.finish();
             let Some((last_id, _)) = page.last() else {
@@ -1386,7 +1427,9 @@ impl TokenSave {
             };
             cursor = *last_id;
             let mut refs: Vec<UnresolvedRef> = page.into_iter().map(|(_, r)| r).collect();
-            total += refs.len();
+            if filter.is_none() {
+                total += refs.len();
+            }
             let mut filter_span = touched.map(|_| {
                 let mut span = crate::profile::span(ResolvePhase::RefFilter);
                 span.add_rows(refs.len() as u64, 0);
@@ -4949,5 +4992,95 @@ mod extraction_ownership_tests {
             crate::memstats::current_rss_bytes()
         );
         assert_eq!(result.file_count, 200);
+    }
+}
+
+#[cfg(test)]
+mod affected_reference_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn indexed_candidates_cover_full_invalidations_across_pages() {
+        let dir = tempfile::tempdir().expect("temporary graph");
+        std::fs::write(dir.path().join("caller.c"), "void caller(void) {}\n")
+            .expect("write fixture");
+        let index = TokenSave::init(dir.path()).await.expect("initialize");
+        index.index_all().await.expect("index");
+        let caller = index
+            .get_all_nodes()
+            .await
+            .expect("load nodes")
+            .into_iter()
+            .find(|node| node.name == "caller")
+            .expect("caller");
+        let inputs = [
+            ("caller.c", "local"),
+            ("other.c", "Target"),
+            ("other.c", "scope.Target"),
+            ("other.c", "scope::Target"),
+            ("other.c", "unrelated"),
+            ("other.c", "another_unrelated"),
+            ("user.rs", "Target::method"),
+            ("user.go", "other.Target"),
+            ("ui.cs", "new Target<X>(input)"),
+            ("ui.axaml", "xaml::Binding::ViewModel.Target"),
+            ("script.py", "os.unrelated"),
+        ];
+        let refs: Vec<_> = inputs
+            .into_iter()
+            .enumerate()
+            .map(|(line, (file, name))| UnresolvedRef {
+                from_node_id: caller.id.clone(),
+                reference_name: name.into(),
+                reference_kind: EdgeKind::Calls,
+                line: u32::try_from(line).expect("fixture line"),
+                column: 0,
+                file_path: file.into(),
+            })
+            .collect();
+        index
+            .db
+            .insert_unresolved_refs(&refs)
+            .await
+            .expect("seed refs");
+        let mut touched = TouchedSet::new();
+        touched.touch_file("caller.c");
+        touched.touch_file("changed.cs");
+        touched.touch_nodes([&crate::resolution::TouchedNode {
+            kind: NodeKind::Struct,
+            name: "Target".into(),
+            qualified_name: "target.c::Target".into(),
+        }]);
+        let (files, names) = index
+            .affected_reference_filter(&touched)
+            .await
+            .expect("plan candidates")
+            .expect("selective fixture");
+        let full = index
+            .db
+            .get_raw_unresolved_refs_after(0, 100)
+            .await
+            .expect("full scan");
+        let mut selected = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let page = index
+                .db
+                .get_affected_unresolved_refs_after(cursor, 2, &files, &names)
+                .await
+                .expect("candidate page");
+            let Some((id, _)) = page.last() else { break };
+            assert!(*id > cursor);
+            cursor = *id;
+            selected.extend(page);
+        }
+        assert!(selected.len() < full.len());
+        let affected_ids = |rows: &[(i64, UnresolvedRef)]| {
+            rows.iter()
+                .filter(|(_, row)| touched.needs_resolve(&row.file_path, &row.reference_name))
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(affected_ids(&selected), affected_ids(&full));
     }
 }

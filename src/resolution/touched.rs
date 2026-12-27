@@ -244,6 +244,24 @@ impl TouchedSet {
         &self.files
     }
 
+    /// The reference-name keys available to an indexed invalidation query.
+    pub(crate) fn names(&self) -> &HashSet<String> {
+        &self.names
+    }
+
+    /// Whether a stored reference in this file can depend on evidence beyond
+    /// its own file, full spelling, and indexed reference leaf. The query
+    /// separately includes constructor spellings and Python import evidence.
+    pub(crate) fn needs_file_candidates(&self, path: &str) -> bool {
+        let language = super::resolver::lang_from_path(path);
+        language == "rust"
+            || (self.java_changed && language == "java")
+            || (self.csharp_changed
+                && super::resolver::xaml_reference_name(path, "xaml::").is_some())
+            || super::has_typed_receiver_refs(path)
+            || super::js_specifier::is_js_family_importer(path)
+    }
+
     /// Number of distinct name-index keys affected by this pass.
     pub fn name_count(&self) -> usize {
         self.names.len()
