@@ -1,5 +1,6 @@
 //! Rust calls that a name match alone would link to a crate the caller cannot
-//! use, or to a type it does not name (#136).
+//! use, or to a type it does not name (#136), and calls into the standard
+//! library, which every crate can use (#159).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -408,4 +409,282 @@ async fn a_library_outside_of_src_can_use_every_folder() {
         calls(&ts).await,
         edges(&["lib.rs::text -> examples/mod.rs::Recorder::replace_all"])
     );
+}
+
+const PROCESS: &str = "pub struct Command;\n\
+    impl Command { pub fn new(_program: &str) -> Command { Command } }\n";
+
+const RUNS_CARGO: &str = "use std::process::Command;\n\
+    pub fn run_cargo() { Command::new(\"cargo\"); }\n";
+
+const RUN_CARGO_LINK: &str =
+    "tool/src/lib.rs::run_cargo -> library/std/src/process.rs::Command::new";
+
+#[tokio::test]
+async fn a_crate_can_use_the_standard_library_without_declaring_it() {
+    for tool in ["", "[dependencies]\nother = \"1\"\n"] {
+        let (_dir, ts) = indexed(&[
+            ("library/std/Cargo.toml", &manifest("std", "")),
+            ("library/std/src/lib.rs", "pub mod process;\n"),
+            ("library/std/src/process.rs", PROCESS),
+            ("tool/Cargo.toml", &manifest("tool", tool)),
+            ("tool/src/lib.rs", RUNS_CARGO),
+        ])
+        .await;
+        assert_eq!(calls(&ts).await, edges(&[RUN_CARGO_LINK]), "{tool}");
+    }
+}
+
+/// `core` counts only as a part of `std`, and the other dependencies of `std`
+/// and its test files do not count at all.
+#[tokio::test]
+async fn only_the_standard_library_needs_no_declaration() {
+    let std = manifest(
+        "std",
+        "[dependencies]\ncore = { path = \"../core\" }\nunwind = { path = \"../unwind\" }\n",
+    );
+    let nothing = "pub fn nothing() {}\n";
+    let core_link = "tool/src/lib.rs::text -> library/core/src/lib.rs::Recorder::replace_all";
+    for (std, recorder, expected) in [
+        (Some(&std), "library/core/src/lib.rs", edges(&[core_link])),
+        (Some(&std), "library/unwind/src/lib.rs", edges(&[])),
+        (Some(&std), "library/std/tests/support.rs", edges(&[])),
+        (Some(&std), "unrelated/src/lib.rs", edges(&[])),
+        (None, "library/core/src/lib.rs", edges(&[])),
+    ] {
+        let core = manifest("core", "");
+        let unwind = manifest("unwind", "");
+        let unrelated = manifest("unrelated", "");
+        let tool = manifest("tool", "");
+        let mut files: Vec<(&str, &str)> = vec![
+            ("library/core/Cargo.toml", &core),
+            ("library/unwind/Cargo.toml", &unwind),
+            ("unrelated/Cargo.toml", &unrelated),
+            ("tool/Cargo.toml", &tool),
+            ("tool/src/lib.rs", USES_RECORDER_NAMES),
+            (recorder, RECORDER),
+        ];
+        if let Some(std) = std {
+            files.push(("library/std/Cargo.toml", std));
+            files.push(("library/std/src/lib.rs", nothing));
+        }
+        let (_dir, ts) = indexed(&files).await;
+        assert_eq!(calls(&ts).await, expected, "{recorder}");
+    }
+}
+
+/// The first revision of the crate rule had no links to the standard library.
+#[tokio::test]
+async fn an_index_from_the_first_crate_rule_gains_its_missing_links() {
+    let (_dir, ts) = indexed(&[
+        ("library/std/Cargo.toml", &manifest("std", "")),
+        ("library/std/src/lib.rs", "pub mod process;\n"),
+        ("library/std/src/process.rs", PROCESS),
+        ("tool/Cargo.toml", &manifest("tool", "")),
+        ("tool/src/lib.rs", RUNS_CARGO),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    let caller = nodes
+        .iter()
+        .find(|node| node.name == "run_cargo")
+        .expect("caller");
+    ts.db()
+        .delete_edges_by_source(&caller.id)
+        .await
+        .expect("delete the link");
+    let stored = ts.db().get_metadata("rust_crates").await.expect("metadata");
+    let stored = stored.expect("fingerprint");
+    let (_, packages) = stored.split_once(':').expect("revision");
+    ts.db()
+        .set_metadata("rust_crates", &format!("1:{packages}"))
+        .await
+        .expect("restore the first revision");
+    assert_eq!(calls(&ts).await, edges(&[]));
+
+    ts.sync().await.expect("sync");
+    assert_eq!(calls(&ts).await, edges(&[RUN_CARGO_LINK]));
+}
+
+/// A small standard library with the places that the paths below name.
+fn library() -> Vec<(&'static str, String)> {
+    let std = "[dependencies]\ncore = { path = \"../core\" }\nalloc = { path = \"../alloc\" }\n";
+    let alloc = "[dependencies]\ncore = { path = \"../core\" }\n";
+    let command = "impl Command { pub fn new() -> Command { Command } }\n";
+    vec![
+        ("library/std/Cargo.toml", manifest("std", std)),
+        ("library/std/src/lib.rs", "pub mod process;\n".into()),
+        (
+            "library/std/src/process.rs",
+            format!("pub struct Command;\n{command}pub struct Child;\nimpl Child {{ pub fn new() {{}} }}\n"),
+        ),
+        (
+            "library/std/src/sys/process.rs",
+            format!("pub struct Command;\n{command}"),
+        ),
+        (
+            "library/std/src/sync/first.rs",
+            "pub struct Lock;\nimpl Lock { pub fn new() {} }\n".into(),
+        ),
+        (
+            "library/std/src/sync/second.rs",
+            "pub struct Lock;\nimpl Lock { pub fn new() {} }\n".into(),
+        ),
+        ("library/alloc/Cargo.toml", manifest("alloc", alloc)),
+        (
+            "library/alloc/src/vec/mod.rs",
+            "pub struct Vec<T>;\nimpl<T> Vec<T> { pub fn new() {} }\n".into(),
+        ),
+        ("library/core/Cargo.toml", manifest("core", "")),
+        ("library/core/src/mem.rs", "pub fn take() {}\n".into()),
+        ("library/core/src/cell.rs", "pub fn take() {}\n".into()),
+        (
+            "library/core/src/iter/sources/repeat.rs",
+            "pub fn repeat() {}\nfn hidden() {}\n".into(),
+        ),
+        ("library/core/src/iter/tests.rs", "pub fn only_a_test() {}\n".into()),
+        ("library/core/src/str.rs", "pub fn repeat() {}\n".into()),
+    ]
+}
+
+/// The `calls` edges of a crate `tool` whose function `go` has the body `body`.
+async fn calls_of_tool(library: Vec<(&'static str, String)>, body: &str) -> BTreeSet<String> {
+    let mut files = library;
+    files.push(("tool/Cargo.toml", manifest("tool", "")));
+    files.push(("tool/src/lib.rs", format!("pub fn go() {{ {body} }}\n")));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, content)| (*name, content.as_str()))
+        .collect();
+    let (_dir, ts) = indexed(&files).await;
+    calls(&ts).await
+}
+
+#[tokio::test]
+async fn a_fully_written_path_reaches_the_item_that_it_names() {
+    for (call, target) in [
+        (
+            "std::process::Command::new()",
+            "std/src/process.rs::Command::new",
+        ),
+        (
+            "std::process::Child::new()",
+            "std/src/process.rs::Child::new",
+        ),
+        ("core::mem::take()", "core/src/mem.rs::take"),
+        // `std` exports the items of `core` and `alloc`.
+        ("std::mem::take()", "core/src/mem.rs::take"),
+        (
+            "std::vec::Vec::<u8>::new()",
+            "alloc/src/vec/mod.rs::Vec<T>::new",
+        ),
+        (
+            "alloc::vec::Vec::new()",
+            "alloc/src/vec/mod.rs::Vec<T>::new",
+        ),
+        // Declared in a module below the one that exports it.
+        (
+            "std::iter::repeat()",
+            "core/src/iter/sources/repeat.rs::repeat",
+        ),
+    ] {
+        let expected = format!("tool/src/lib.rs::go -> library/{target}");
+        let found = calls_of_tool(library(), &format!("{call};")).await;
+        assert_eq!(found, edges(&[expected.as_str()]), "{call}");
+    }
+}
+
+#[tokio::test]
+async fn a_fully_written_path_reaches_nothing_else_with_the_same_name() {
+    for call in [
+        // Another module or type.
+        "std::thread::Command::new()",
+        "std::process::Stdio::new()",
+        "std::process::take()",
+        // `core` does not export `std` or `alloc`.
+        "core::process::Command::new()",
+        "core::vec::Vec::new()",
+        // Two types fit.
+        "std::sync::Lock::new()",
+        // Not public, and in a test module.
+        "std::iter::hidden()",
+        "std::iter::only_a_test()",
+    ] {
+        let found = calls_of_tool(library(), &format!("{call};")).await;
+        assert_eq!(found, edges(&[]), "{call}");
+    }
+}
+
+/// `core` belongs to the standard library only next to `std`.
+#[tokio::test]
+async fn a_fully_written_path_stays_external_without_the_standard_library() {
+    let mut own_core = library();
+    own_core.retain(|(name, _)| !name.starts_with("library/std/"));
+    for call in ["core::mem::take()", "std::process::Command::new()"] {
+        let found = calls_of_tool(own_core.clone(), &format!("{call};")).await;
+        assert_eq!(found, edges(&[]), "{call}");
+    }
+}
+
+#[tokio::test]
+async fn proc_macro_and_test_need_no_declaration_in_a_file_that_names_them() {
+    let sysroot = "[dependencies]\nstd = { path = \"../std\" }\ntest = { path = \"../test\" }\n\
+        proc_macro = { path = \"../proc_macro\" }\n";
+    let bencher = "pub struct Bencher;\nimpl Bencher { pub fn measure(&self) {} }\n";
+    let span = "pub struct Span;\nimpl Span { pub fn call_site() {} }\n";
+    let bench = "pub fn bench(b: &mut Bencher) { b.measure(); }\n";
+    let measured = "tool/src/lib.rs::bench -> library/test/src/lib.rs::Bencher::measure";
+    let called = "tool/src/lib.rs::go -> library/proc_macro/src/lib.rs::Span::call_site";
+    for (sysroot, source, expected) in [
+        (
+            Some(sysroot),
+            format!("use test::Bencher;\n{bench}"),
+            edges(&[measured]),
+        ),
+        (
+            Some(sysroot),
+            format!("use other::Bencher;\n{bench}"),
+            edges(&[]),
+        ),
+        (
+            Some(sysroot),
+            "pub fn go() { proc_macro::Span::call_site(); }\n".into(),
+            edges(&[called]),
+        ),
+        (
+            Some(sysroot),
+            format!("use test::*;\n{bench}"),
+            edges(&[measured]),
+        ),
+        // `Span` is from another crate.
+        (
+            Some(sysroot),
+            "use proc_macro as pm;\nuse proc_macro2::Span;\npub fn go() { Span::call_site(); }\n"
+                .into(),
+            edges(&[]),
+        ),
+        (None, format!("use test::Bencher;\n{bench}"), edges(&[])),
+    ] {
+        let sysroot = sysroot.map(|sections| manifest("sysroot", sections));
+        let std = manifest("std", "");
+        let test = manifest("test", "");
+        let proc_macro = manifest("proc_macro", "");
+        let tool = manifest("tool", "");
+        let mut files: Vec<(&str, &str)> = vec![
+            ("library/std/Cargo.toml", &std),
+            ("library/std/src/lib.rs", "pub fn nothing() {}\n"),
+            ("library/test/Cargo.toml", &test),
+            ("library/test/src/lib.rs", bencher),
+            ("library/proc_macro/Cargo.toml", &proc_macro),
+            ("library/proc_macro/src/lib.rs", span),
+            ("tool/Cargo.toml", &tool),
+            ("tool/src/lib.rs", &source),
+        ];
+        if let Some(sysroot) = &sysroot {
+            files.push(("library/sysroot/Cargo.toml", sysroot));
+            files.push(("library/sysroot/src/lib.rs", "// empty\n"));
+        }
+        let (_dir, ts) = indexed(&files).await;
+        assert_eq!(calls(&ts).await, expected, "{source}");
+    }
 }

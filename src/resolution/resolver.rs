@@ -7,6 +7,7 @@ mod frameworks;
 mod java;
 mod js_classes;
 mod python_imports;
+mod rust_library;
 mod rust_modules;
 
 pub(super) use python_imports::{imports, module_path, Import};
@@ -21,6 +22,7 @@ use super::constants::{
 use super::rust_crates::RustCrates;
 use crate::extraction::is_vue_option_member;
 use crate::extraction::python_imports::ImportEvidence;
+use crate::extraction::rust_calls::{self, CallForm};
 use crate::extraction::swift_constants::SWIFT_TRAILING_CLOSURE_LABEL;
 use crate::types::{
     AmbiguousCall, Edge, EdgeKind, Node, NodeKind, ResolutionResult, ResolvedBy, ResolvedRef,
@@ -289,6 +291,9 @@ const SIMPLE_NAME_MATCH: &str = "simple-name-match";
 /// receiver may be a value of any type, so the two fallbacks are not equally
 /// trustworthy.
 const PATH_TAIL_MATCH: &str = "path-tail-match";
+
+/// `resolved_by` tag of the exact name match (strategy 2).
+const EXACT_MATCH: &str = "exact-match";
 
 /// `GDScript` is deliberately absent from [`lang_from_path`]: a `.gd` call into
 /// a godot-cpp method (#269) relies on the cross-language confidence that an
@@ -1059,6 +1064,16 @@ impl<'a> ReferenceResolver<'a> {
     ///
     /// Returns `None` if no strategy can resolve the reference.
     pub fn resolve_one(&self, uref: &UnresolvedRef) -> Option<ResolvedRef> {
+        // Checked on the result: leaving such candidates out would make another
+        // one with the same name look like the only choice.
+        self.resolve_by_form(uref).filter(|resolved| {
+            self.node_id_cache
+                .get(resolved.target_node_id.as_str())
+                .is_none_or(|target| !rust_modules::lacks_receiver(uref, target))
+        })
+    }
+
+    fn resolve_by_form(&self, uref: &UnresolvedRef) -> Option<ResolvedRef> {
         if let frameworks::Dispatch::Handled(result) = frameworks::resolve(self, uref) {
             return result;
         }
@@ -1073,6 +1088,18 @@ impl<'a> ReferenceResolver<'a> {
             && crate::extraction::java_calls::is_method_reference(&uref.reference_name)
         {
             return self.resolve_java_method_reference(uref);
+        }
+        match rust_calls::decode(&uref.reference_name) {
+            Some(CallForm::Macro(_)) => return self.resolve_rust_macro(uref),
+            Some(CallForm::Method(name)) => return self.resolve_rust_method(uref, name),
+            None => {}
+        }
+        if uref.reference_kind == EdgeKind::Calls && lang_from_path(&uref.file_path) == "rust" {
+            if let Some(name) = rust_calls::self_method(&uref.reference_name) {
+                return self
+                    .resolve_rust_own_trait(uref, name)
+                    .or_else(|| self.resolve_rust_method(uref, name));
+            }
         }
         // Skip `Uses` edges whose reference name is a stdlib, external crate,
         // or wildcard import path. These create false cross-file edges when
@@ -1268,6 +1295,9 @@ impl<'a> ReferenceResolver<'a> {
                 .reference_name
                 .rsplit_once("::")
                 .unwrap_or(("", &uref.reference_name));
+            if rust_library::is_library_path(uref) {
+                return self.resolve_library_path(uref);
+            }
             if self.is_unresolvable_path(uref, qualifier) {
                 return None;
             }
@@ -3028,7 +3058,7 @@ impl<'a> ReferenceResolver<'a> {
                 original: uref.clone(),
                 target_node_id: candidates[0].id.clone(),
                 confidence,
-                resolved_by: "exact-match".to_string(),
+                resolved_by: EXACT_MATCH.to_string(),
             });
         }
 
@@ -3215,18 +3245,9 @@ impl<'a> ReferenceResolver<'a> {
     /// `Self::Error` and `V::Value` are associated types: their last segment
     /// is no evidence for a project type named `Error` or `Value`, and binding
     /// them that way was a recurring SCIP contradiction (#1109). The same goes
-    /// for a qualified projection (`<V as Visitor>::Value`), a type parameter
-    /// (an upper-case qualifier that names nothing in the graph), and a
-    /// standard-library path (`std::io::Error`, Rust only).
+    /// for a qualified projection (`<V as Visitor>::Value`) and a type parameter
+    /// (an upper-case qualifier that names nothing in the graph).
     fn is_unresolvable_path(&self, uref: &UnresolvedRef, qualifier: &str) -> bool {
-        if lang_from_path(&uref.file_path) == "rust"
-            && qualifier
-                .split("::")
-                .next()
-                .is_some_and(|root| RUST_EXTERNAL_ROOTS.contains(&root))
-        {
-            return true;
-        }
         if !matches!(uref.reference_kind, EdgeKind::TypeOf | EdgeKind::Returns) {
             return false;
         }
@@ -3396,6 +3417,10 @@ impl<'a> ReferenceResolver<'a> {
             EdgeKind::Calls | EdgeKind::DeferredCalls
         ) || self.is_java_extractor_bound_call(uref)
             || (is_java_method_call(uref) && !has_unknown_java_receiver(uref))
+            || matches!(
+                rust_calls::decode(&uref.reference_name),
+                Some(CallForm::Macro(_))
+            )
         {
             return None;
         }
@@ -3417,6 +3442,7 @@ impl<'a> ReferenceResolver<'a> {
             .copied()
             .filter(|n| kind_compatible(uref, &n.kind))
             .filter(|n| self.is_nameable_from_rust(uref, n))
+            .filter(|n| !rust_modules::lacks_receiver(uref, n))
             .filter(|n| {
                 !template_bare || n.file_path == uref.file_path || is_ruby_template_helper(n)
             })
@@ -4009,6 +4035,9 @@ enum ReceiverShape {
 }
 
 fn receiver_shape(uref: &UnresolvedRef) -> ReceiverShape {
+    if let Some(CallForm::Method(_)) = rust_calls::decode(&uref.reference_name) {
+        return ReceiverShape::MaybeForeign;
+    }
     if uref.reference_kind != EdgeKind::Calls || uref.reference_name.contains("::") {
         return ReceiverShape::NoReceiver;
     }
@@ -4132,7 +4161,7 @@ fn resolve_from_filtered<'a>(
     resolve_from_filtered_named(
         uref,
         kind_filtered,
-        "exact-match",
+        EXACT_MATCH,
         import_index,
         Reachability::Unrestricted,
         node_by_id,

@@ -31,8 +31,14 @@ const JS_EXTRACTION_METADATA: &str = "js_extraction_revision";
 // Re-extract JavaScript files for their base classes (#135).
 const JS_EXTRACTION_REVISION: &str = "1";
 const RUST_EXTRACTION_METADATA: &str = "rust_extraction_revision";
-// Re-extract Rust and Rattle files to drop false associated type edges (#147).
-const RUST_EXTRACTION_REVISION: &str = "2";
+// Re-extract Rust and Rattle files to drop false associated type edges (#147)
+// and to tell macros, conditions and method calls from other calls (#159).
+const RUST_EXTRACTION_REVISION: &str = "3";
+
+/// From this number of extracted files, a sync empties the reverse-dispatch
+/// caller map first instead of updating it with every deleted call. Below it,
+/// the map stays usable for queries during the sync.
+const BULK_EXTRACTION_FILES: usize = 100;
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -1902,7 +1908,7 @@ impl TokenSave {
             touched.touch_nodes(&node_touch_records(&result.nodes));
             self.touch_java_surface(&mut touched, &file_path, &result.nodes)
                 .await?;
-            self.db.delete_nodes_by_file(&file_path).await?;
+            self.db.delete_nodes_except_bodies(&file_path).await?;
             self.db.insert_nodes(&result.nodes).await?;
             if let Ok(source) = sync::read_source_file(&project_root.join(&file_path)) {
                 body_documents.extend(build_executable_body_documents(
@@ -1929,8 +1935,9 @@ impl TokenSave {
             });
         }
         log_partly_indexed(&partly_indexed);
+        let extracted: Vec<&str> = file_records.iter().map(|file| file.path.as_str()).collect();
         self.db
-            .insert_executable_body_documents(&body_documents)
+            .replace_executable_body_documents(&extracted, &body_documents)
             .await?;
 
         // Phase 2: insert all queued edges now that every node is present.
@@ -2607,6 +2614,9 @@ impl TokenSave {
         let mut file_records = Vec::with_capacity(total);
         let mut partly_indexed = Vec::new();
         let mut body_documents = Vec::new();
+        if total >= BULK_EXTRACTION_FILES {
+            self.db.clear_trait_dispatch_callers().await?;
+        }
         for (idx, (file_path, result, hash, size, mtime)) in
             sync_extractions.into_iter().enumerate()
         {
@@ -2629,7 +2639,7 @@ impl TokenSave {
             touched.touch_nodes(&node_touch_records(&result.nodes));
             self.touch_java_surface(&mut touched, &file_path, &result.nodes)
                 .await?;
-            self.db.delete_nodes_by_file(&file_path).await?;
+            self.db.delete_nodes_except_bodies(&file_path).await?;
             self.db.insert_nodes(&result.nodes).await?;
             if let Ok(source) = sync::read_source_file(&project_root.join(&file_path)) {
                 body_documents.extend(build_executable_body_documents(
@@ -2656,8 +2666,9 @@ impl TokenSave {
             });
         }
         log_partly_indexed(&partly_indexed);
+        let extracted: Vec<&str> = file_records.iter().map(|file| file.path.as_str()).collect();
         self.db
-            .insert_executable_body_documents(&body_documents)
+            .replace_executable_body_documents(&extracted, &body_documents)
             .await?;
 
         // Phase 2: insert all queued edges now that every node is present.

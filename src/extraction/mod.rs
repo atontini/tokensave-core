@@ -12,6 +12,7 @@ mod java_extractor;
 mod kotlin_extractor;
 mod python_extractor;
 pub(crate) mod python_imports;
+pub(crate) mod rust_calls;
 mod rust_extractor;
 mod scala_extractor;
 mod svelte_extractor;
