@@ -223,6 +223,10 @@ impl Database {
     /// Read a conservative candidate superset for incremental invalidation.
     /// Each arm can use the existing file, full-name, or leaf index. UNION
     /// deduplicates ids before paging and keeps the original insertion order.
+    ///
+    /// `names_json` holds `TouchedSet::reference_keys`, which cover plain
+    /// constructor calls. Only constructor spellings with type arguments or
+    /// inner whitespace need the pattern arm: their leaf is not the type name.
     pub(crate) async fn get_affected_unresolved_refs_after(
         &self,
         after_id: i64,
@@ -242,7 +246,7 @@ impl Database {
                  WHERE reference_leaf IN (SELECT value FROM json_each(?4)) AND id > ?1
                  UNION
                  SELECT id FROM unresolved_refs
-                 WHERE reference_name GLOB 'new *' AND id > ?1
+                 WHERE reference_name GLOB 'new *[<\t\n\r ]*' AND id > ?1
                  UNION
                  SELECT id FROM unresolved_refs
                  WHERE reference_name GLOB '<py-import:*' AND id > ?1

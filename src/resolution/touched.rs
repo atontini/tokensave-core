@@ -32,6 +32,11 @@ use std::collections::HashSet;
 use super::touched_python::TouchedPython;
 use crate::types::{Node, NodeKind, UnresolvedRef};
 
+/// Prefixes that some references store in front of the name they depend on:
+/// constructor calls (`new Type`) and exact Smarty template paths
+/// (`smarty:file:templates/header.tpl`).
+const REFERENCE_KEY_PREFIXES: &[&str] = &["new ", "smarty:file:"];
+
 /// The identity of one reference, for scoping the ambiguity replacement to the
 /// references a pass actually re-resolved (#484 phase 3).
 ///
@@ -244,14 +249,24 @@ impl TouchedSet {
         &self.files
     }
 
-    /// The reference-name keys available to an indexed invalidation query.
-    pub(crate) fn names(&self) -> &HashSet<String> {
-        &self.names
+    /// Every spelling an indexed invalidation query must look up, as a full
+    /// reference name or as a reference leaf, to find the references that
+    /// [`Self::needs_resolve`] accepts because of a touched name.
+    ///
+    /// A reference that stores its target behind a prefix has that prefix in
+    /// its name and possibly its leaf, so each such prefix must be in
+    /// [`REFERENCE_KEY_PREFIXES`]. Otherwise a sync silently skips it.
+    pub(crate) fn reference_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.names.iter().cloned().collect();
+        for prefix in REFERENCE_KEY_PREFIXES {
+            keys.extend(self.names.iter().map(|name| format!("{prefix}{name}")));
+        }
+        keys
     }
 
     /// Whether a stored reference in this file can depend on evidence beyond
-    /// its own file, full spelling, and indexed reference leaf. The query
-    /// separately includes constructor spellings and Python import evidence.
+    /// its own file and [`Self::reference_keys`]. The query separately
+    /// includes generic constructor spellings and Python import evidence.
     pub(crate) fn needs_file_candidates(&self, path: &str) -> bool {
         let language = super::resolver::lang_from_path(path);
         language == "rust"

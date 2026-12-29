@@ -1368,7 +1368,7 @@ impl TokenSave {
         }
 
         let files = serde_json::to_string(&candidates)?;
-        let names = serde_json::to_string(touched.names())?;
+        let names = serde_json::to_string(&touched.reference_keys())?;
         Ok(Some((files, names)))
     }
 
@@ -5007,11 +5007,17 @@ mod extraction_ownership_tests {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "a failed fixture step should fail the test"
+)]
 mod affected_reference_tests {
     use super::*;
 
     #[tokio::test]
     async fn indexed_candidates_cover_full_invalidations_across_pages() {
+        const TEMPLATE_REFERENCE: &str = "smarty:file:templates/header.tpl";
+
         let dir = tempfile::tempdir().expect("temporary graph");
         std::fs::write(dir.path().join("caller.c"), "void caller(void) {}\n")
             .expect("write fixture");
@@ -5036,6 +5042,15 @@ mod affected_reference_tests {
             ("ui.cs", "new Target<X>(input)"),
             ("ui.axaml", "xaml::Binding::ViewModel.Target"),
             ("script.py", "os.unrelated"),
+            ("Plain.java", "new Target"),
+            ("Plain.java", "new scope.Target"),
+            ("Generic.java", "new Target<scope.Argument>"),
+            ("Generic.java", "new scope.Target<scope.Argument>"),
+            ("Wrapped.java", "new scope.\n    Target"),
+            ("Plain.scala", "new Target"),
+            ("Plain.java", "new Unrelated"),
+            // Exact template paths have the leaf `tpl`.
+            ("page.php", TEMPLATE_REFERENCE),
         ];
         let refs: Vec<_> = inputs
             .into_iter()
@@ -5062,6 +5077,11 @@ mod affected_reference_tests {
             name: "Target".into(),
             qualified_name: "target.c::Target".into(),
         }]);
+        touched.touch_nodes([&crate::resolution::TouchedNode {
+            kind: NodeKind::File,
+            name: "templates/header.tpl".into(),
+            qualified_name: "templates/header.tpl".into(),
+        }]);
         let (files, names) = index
             .affected_reference_filter(&touched)
             .await
@@ -5086,6 +5106,12 @@ mod affected_reference_tests {
             selected.extend(page);
         }
         assert!(selected.len() < full.len());
+        let is_selected = |name: &str| selected.iter().any(|(_, row)| row.reference_name == name);
+        assert!(is_selected(TEMPLATE_REFERENCE), "template path was skipped");
+        assert!(
+            !is_selected("new Unrelated"),
+            "unrelated constructor was read"
+        );
         let affected_ids = |rows: &[(i64, UnresolvedRef)]| {
             rows.iter()
                 .filter(|(_, row)| touched.needs_resolve(&row.file_path, &row.reference_name))
