@@ -145,6 +145,17 @@ impl NodeFilter {
     }
 }
 
+/// Which rows of a file to delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileRows {
+    /// Everything, with the record of the file.
+    All,
+    /// Everything that extraction and resolution write.
+    Graph,
+    /// Like [`Self::Graph`], but the searchable bodies stay.
+    GraphExceptBodies,
+}
+
 impl Database {
     /// Inserts or replaces a single node.
     pub async fn insert_node(&self, node: &Node) -> Result<()> {
@@ -1113,6 +1124,8 @@ impl Database {
     /// C++ functions and constructors that share a name with a call carrying an
     /// argument count keep theirs: the resolver reads parameter lists and
     /// default values.
+    /// A Rust function without `self` gets an empty signature, so that no call on
+    /// a receiver resolves to it.
     /// A Java `import static` keeps its signature so the resolver can tell it
     /// from a type import with the same name. A Python import that binds
     /// another name than the declaration's keeps its statement too.
@@ -1195,7 +1208,11 @@ impl Database {
                                        'template')
                               AND name IN (SELECT reference_leaf FROM unresolved_refs
                                            WHERE reference_name >= ?1 AND reference_name < ?2)
-                         THEN signature END AS signature,
+                         THEN signature
+                         WHEN (file_path LIKE '%.rs' OR file_path LIKE '%.rt')
+                              AND kind IN ('function', 'method')
+                              AND instr(signature, 'self') = 0
+                         THEN '' END AS signature,
                     visibility, is_async, branches, loops, returns, max_nesting, unsafe_blocks, unchecked_calls, assertions, updated_at, attrs_start_line, parent_id, cognitive_complexity, distinct_operators, distinct_operands, total_operators, total_operands
                  FROM nodes",
                 params![
@@ -1328,10 +1345,19 @@ impl Database {
 
     /// Deletes a file's nodes, edges, references, vectors and ambiguity records.
     pub async fn delete_nodes_by_file(&self, file_path: &str) -> Result<()> {
-        self.delete_file_graph(file_path, false).await
+        self.delete_file_graph(file_path, FileRows::Graph).await
     }
 
-    pub(super) async fn delete_file_graph(&self, file_path: &str, remove_file: bool) -> Result<()> {
+    /// [`Self::delete_nodes_by_file`] without the searchable bodies. The caller
+    /// replaces those of all its files at once with
+    /// [`Self::replace_executable_body_documents`], because each deletion reads
+    /// the whole body index.
+    pub(crate) async fn delete_nodes_except_bodies(&self, file_path: &str) -> Result<()> {
+        self.delete_file_graph(file_path, FileRows::GraphExceptBodies)
+            .await
+    }
+
+    pub(super) async fn delete_file_graph(&self, file_path: &str, rows: FileRows) -> Result<()> {
         debug_assert!(
             !file_path.is_empty(),
             "delete_nodes_by_file called with empty file_path"
@@ -1348,11 +1374,13 @@ impl Database {
         let _write_guard = self.lock_writes().await;
         let tx_span = super::super::profiled::transaction_span();
         let tx = self.begin_write().await?;
-        tx.execute(
-            "DELETE FROM executable_body_fts WHERE file_path = ?1",
-            params![file_path],
-        )
-        .await?;
+        if rows != FileRows::GraphExceptBodies {
+            tx.execute(
+                "DELETE FROM executable_body_fts WHERE file_path = ?1",
+                params![file_path],
+            )
+            .await?;
+        }
         tx.execute(
             "DELETE FROM ambiguous_calls WHERE file_path = ?1",
             params![file_path],
@@ -1412,7 +1440,7 @@ impl Database {
                 operation: "delete_nodes_by_file".to_string(),
             })?;
 
-        if remove_file {
+        if rows == FileRows::All {
             tx.execute("DELETE FROM files WHERE path = ?1", params![file_path])
                 .await?;
         }

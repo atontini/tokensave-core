@@ -6,6 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tree_sitter::{Node as TsNode, Parser, Range, Tree};
 
 use crate::extraction::complexity::{count_complexity, RUST_COMPLEXITY};
+use crate::extraction::rust_calls;
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
@@ -17,6 +18,15 @@ const MAX_MACRO_ITEM_DEPTH: usize = 8;
 const RUST_ITEM_KEYWORDS: &[&str] = &[
     "fn", "struct", "enum", "trait", "impl", "use", "const", "static", "type", "mod",
 ];
+
+/// The node kind of `self`.
+const SELF_KIND: &str = "self";
+
+/// The macro that evaluates a configuration condition.
+const CFG_MACRO: &str = "cfg";
+
+/// What combines configuration conditions.
+const CONDITION_NAMES: [&str; 3] = ["all", "any", "not"];
 
 /// Extracts code graph nodes and edges from Rust source files using tree-sitter.
 pub struct RustExtractor;
@@ -1001,7 +1011,7 @@ impl RustExtractor {
         if let Some(parent_id) = state.parent_node_id() {
             state.unresolved_refs.push(UnresolvedRef {
                 from_node_id: parent_id.to_string(),
-                reference_name: macro_name,
+                reference_name: rust_calls::encode_macro(&macro_name),
                 reference_kind: EdgeKind::Calls,
                 line: start_line,
                 column: start_column,
@@ -1613,6 +1623,15 @@ impl RustExtractor {
         }
     }
 
+    /// The callee as written. A call on `self` can span lines, which the
+    /// resolver does not expect between `self` and the method.
+    fn callee_name(state: &ExtractionState, callee: TsNode<'_>) -> String {
+        match callee.child_by_field_name("field") {
+            Some(method) if is_self_call(callee) => rust_calls::self_call(&state.node_text(method)),
+            _ => state.node_text(callee),
+        }
+    }
+
     fn extract_call_sites(state: &mut ExtractionState, node: TsNode<'_>, fn_node_id: &str) {
         let mut cursor = node.walk();
         if cursor.goto_first_child() {
@@ -1621,7 +1640,7 @@ impl RustExtractor {
                 match child.kind() {
                     "call_expression" => {
                         if let Some(callee) = child.child_by_field_name("function") {
-                            let callee_name = state.node_text(callee);
+                            let callee_name = Self::callee_name(state, callee);
                             state.unresolved_refs.push(UnresolvedRef {
                                 from_node_id: fn_node_id.to_string(),
                                 reference_name: callee_name.clone(),
@@ -1632,12 +1651,18 @@ impl RustExtractor {
                             });
                             // For dot-calls (e.g. `instance.method()`), also emit
                             // a ref with just the method name so the resolver can
-                            // match it against impl method definitions.
+                            // match it against impl method definitions. A call on
+                            // `self` is known to be one from its first ref.
                             if let Some(method_name) = callee_name.rsplit('.').next() {
-                                if method_name != callee_name {
+                                if method_name != callee_name && !is_self_call(callee) {
+                                    let reference_name = if callee.kind() == "field_expression" {
+                                        rust_calls::encode_method(method_name)
+                                    } else {
+                                        method_name.to_string()
+                                    };
                                     state.unresolved_refs.push(UnresolvedRef {
                                         from_node_id: fn_node_id.to_string(),
-                                        reference_name: method_name.to_string(),
+                                        reference_name,
                                         reference_kind: EdgeKind::Calls,
                                         line: child.start_position().row as u32,
                                         column: child.start_position().column as u32,
@@ -1657,16 +1682,20 @@ impl RustExtractor {
                             },
                             |n| state.node_text(n),
                         );
+                        let is_cfg_macro = macro_name == CFG_MACRO;
                         state.unresolved_refs.push(UnresolvedRef {
                             from_node_id: fn_node_id.to_string(),
-                            reference_name: macro_name,
+                            reference_name: rust_calls::encode_macro(&macro_name),
                             reference_kind: EdgeKind::Calls,
                             line: child.start_position().row as u32,
                             column: child.start_position().column as u32,
                             file_path: state.file_path.clone(),
                         });
                         // Recurse into macro arguments to find nested calls.
-                        Self::extract_call_sites(state, child, fn_node_id);
+                        // `cfg!` takes a condition, which has none.
+                        if !is_cfg_macro {
+                            Self::extract_call_sites(state, child, fn_node_id);
+                        }
                     }
                     // Inside a macro's token_tree, the grammar does not produce
                     // call_expression nodes. Instead, a function call appears as
@@ -1678,7 +1707,8 @@ impl RustExtractor {
                         Self::extract_calls_in_token_tree(state, child, fn_node_id);
                     }
                     // Skip nested function definitions — they are handled separately.
-                    "function_item" => {}
+                    // `#[cfg(not(windows))]` on a statement calls nothing.
+                    "function_item" | "attribute_item" | "inner_attribute_item" => {}
                     _ => {
                         Self::extract_call_sites(state, child, fn_node_id);
                     }
@@ -1693,7 +1723,8 @@ impl RustExtractor {
     /// Scan the children of a `token_tree` node (macro argument list) for
     /// function-call patterns: an `identifier` immediately followed by a
     /// `token_tree` sibling is treated as a call.  We also recurse into nested
-    /// `token_tree` nodes so that deeply-nested calls are found too.
+    /// `token_tree` nodes so that deeply-nested calls are found too, except into
+    /// attributes and `cfg` conditions.
     fn extract_calls_in_token_tree(
         state: &mut ExtractionState,
         node: TsNode<'_>,
@@ -1714,10 +1745,22 @@ impl RustExtractor {
         let mut i = 0;
         while i < children.len() {
             let cur = children[i];
+            if is_condition_or_attribute(&children, i, &state.source) {
+                // `any(unix, feature = "x")` in a condition calls nothing.
+                i += 2;
+                continue;
+            }
             if cur.kind() == "identifier" {
                 // Check whether the next sibling is a token_tree (call arguments).
                 if i + 1 < children.len() && children[i + 1].kind() == "token_tree" {
-                    let callee_name = state.node_text(cur);
+                    let mut callee_name = state.node_text(cur);
+                    if i > 0 && children[i - 1].kind() == "." {
+                        callee_name = if i > 1 && children[i - 2].kind() == SELF_KIND {
+                            rust_calls::self_call(&callee_name)
+                        } else {
+                            rust_calls::encode_method(&callee_name)
+                        };
+                    }
                     state.unresolved_refs.push(UnresolvedRef {
                         from_node_id: fn_node_id.to_string(),
                         reference_name: callee_name,
@@ -2047,6 +2090,14 @@ fn is_item_macro_position(node: TsNode<'_>) -> bool {
     )
 }
 
+/// Whether `callee` is `self.method`.
+fn is_self_call(callee: TsNode<'_>) -> bool {
+    callee.kind() == "field_expression"
+        && callee
+            .child_by_field_name("value")
+            .is_some_and(|receiver| receiver.kind() == SELF_KIND)
+}
+
 /// Returns the argument `token_tree` child of a `macro_invocation`.
 fn find_token_tree(node: TsNode<'_>) -> Option<TsNode<'_>> {
     let mut cursor = node.walk();
@@ -2181,6 +2232,60 @@ fn is_keyword_text(node: &TsNode<'_>, source: &[u8], expected: &str) -> bool {
         && source
             .get(node.start_byte()..node.end_byte())
             .is_some_and(|bytes| bytes == expected.as_bytes())
+}
+
+/// Whether the token at `index` and the `token_tree` after it are an attribute,
+/// the argument of `cfg!`, or a condition such as `any(unix, feature = "x")` or
+/// `not(unix) => ...`.
+///
+/// Macros of the project can take conditions as well, so these are recognised
+/// by their content.
+fn is_condition_or_attribute(tokens: &[TsNode<'_>], index: usize, source: &[u8]) -> bool {
+    let Some(arguments) = tokens
+        .get(index + 1)
+        .filter(|next| next.kind() == "token_tree")
+    else {
+        return false;
+    };
+    let token = tokens[index];
+    let previous = |distance: usize| tokens.get(index.checked_sub(distance)?);
+    match token.kind() {
+        "#" => is_bracketed_token_tree(*arguments),
+        "!" => previous(1).is_some_and(|name| {
+            (name.kind() == "#" && is_bracketed_token_tree(*arguments))
+                || is_keyword_text(name, source, CFG_MACRO)
+        }),
+        _ => {
+            let is_arm = tokens
+                .get(index + 2)
+                .is_some_and(|next| next.kind() == "=>");
+            is_condition_name(&token, source) && (is_arm || states_condition(*arguments, source))
+        }
+    }
+}
+
+fn is_condition_name(token: &TsNode<'_>, source: &[u8]) -> bool {
+    CONDITION_NAMES
+        .iter()
+        .any(|name| is_keyword_text(token, source, name))
+}
+
+/// Whether the arguments contain `key = "value"`, directly or in a nested
+/// condition. No function call does.
+fn states_condition(arguments: TsNode<'_>, source: &[u8]) -> bool {
+    let mut cursor = arguments.walk();
+    let tokens: Vec<TsNode<'_>> = arguments.children(&mut cursor).collect();
+    let has_value = tokens.windows(3).any(|window| {
+        window[0].kind() == "identifier"
+            && window[1].kind() == "="
+            && window[2].kind() == "string_literal"
+    });
+    has_value
+        || tokens.windows(2).any(|window| {
+            window[1].kind() == "token_tree"
+                && is_condition_name(&window[0], source)
+                && states_condition(window[1], source)
+        })
 }
 
 /// Rejects expression-like trees (such as `if flag { fn f() {} }`) that
