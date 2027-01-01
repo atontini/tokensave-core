@@ -2052,13 +2052,21 @@ impl SwiftExtractor {
         names
     }
 
-    /// Whether `node` is the member in `.member` leading-dot shorthand (e.g. `.body`).
-    fn is_leading_dot_shorthand(node: TsNode<'_>) -> bool {
-        node.parent().is_some_and(|p| {
-            p.kind() == "prefix_expression"
-                && p.child_by_field_name("operation")
-                    .is_some_and(|op| op.kind() == ".")
-        })
+    /// Whether `node` starts a leading-dot member expression such as `.body.weight()`.
+    fn is_leading_dot_shorthand(mut node: TsNode<'_>) -> bool {
+        // The grammar can put the entire navigation chain under the dot prefix.
+        while let Some(parent) = node.parent() {
+            if parent.kind() != "navigation_expression"
+                || parent.child_by_field_name("target") != Some(node)
+            {
+                return parent.kind() == "prefix_expression"
+                    && parent
+                        .child_by_field_name("operation")
+                        .is_some_and(|op| op.kind() == ".");
+            }
+            node = parent;
+        }
+        false
     }
 
     /// Whether `call_node` is a subscript (`receiver[idx]`) rather than a call (`receiver(...)`).
